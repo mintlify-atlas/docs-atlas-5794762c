@@ -1,0 +1,191 @@
+---
+title: "Communicator query and inspection functions"
+description: "Query communicator rank, device, and async errors with ncclCommCount, ncclCommUserRank, ncclCommGetAsyncError, ncclGetVersion, and ncclResult_t values."
+---
+
+These functions let you interrogate the properties of an existing communicator or the NCCL library itself without modifying any state. They are safe to call at any point after a communicator is successfully created and before it is destroyed. The `ncclResult_t` enum and its values are also documented here, as every NCCL function returns one.
+
+---
+
+## `ncclResult_t` enum
+
+Every NCCL function returns an `ncclResult_t` value. Check this value after every call.
+
+```c
+typedef enum {
+  ncclSuccess          = 0,
+  ncclUnhandledCudaError = 1,
+  ncclSystemError      = 2,
+  ncclInternalError    = 3,
+  ncclInvalidArgument  = 4,
+  ncclInvalidUsage     = 5,
+  ncclRemoteError      = 6,
+  ncclInProgress       = 7,
+  ncclTimeout          = 8,
+  ncclNumResults       = 9
+} ncclResult_t;
+```
+
+| Value | Enumerator | Description |
+|---|---|---|
+| `0` | `ncclSuccess` | Operation completed successfully. |
+| `1` | `ncclUnhandledCudaError` | A CUDA error occurred that NCCL did not handle internally. Inspect with `cudaGetLastError`. |
+| `2` | `ncclSystemError` | A system-level error occurred (e.g., network or OS error). |
+| `3` | `ncclInternalError` | An NCCL internal error occurred. This is typically a bug; file a report. |
+| `4` | `ncclInvalidArgument` | An argument passed to an NCCL function had an invalid value. |
+| `5` | `ncclInvalidUsage` | The function was called in an incorrect sequence or context. |
+| `6` | `ncclRemoteError` | An error occurred on a remote rank. The communicator may be in a degraded state. |
+| `7` | `ncclInProgress` | The operation is asynchronous and has not yet completed. Poll with `ncclCommGetAsyncError`. |
+| `8` | `ncclTimeout` | An operation exceeded its allowed time to complete. |
+| `9` | `ncclNumResults` | Sentinel value equal to the number of result codes. Not a valid return value. |
+
+<Note>
+  `ncclInProgress` is not an error; it indicates that an asynchronous operation (such as one initiated with `blocking = 0`) is still running. Continue polling until the result changes to `ncclSuccess` or a true error.
+</Note>
+
+---
+
+## `ncclCommCount`
+
+Returns the total number of ranks in the communicator clique.
+
+```c
+ncclResult_t ncclCommCount(const ncclComm_t comm, int* count);
+```
+
+<ParamField path="comm" type="const ncclComm_t" required>
+  A valid communicator handle.
+</ParamField>
+
+<ResponseField name="count" type="int*" required>
+  Output pointer that receives the total number of ranks in `comm`.
+</ResponseField>
+
+---
+
+## `ncclCommCuDevice`
+
+Returns the CUDA device ordinal associated with the communicator.
+
+```c
+ncclResult_t ncclCommCuDevice(const ncclComm_t comm, int* device);
+```
+
+<ParamField path="comm" type="const ncclComm_t" required>
+  A valid communicator handle.
+</ParamField>
+
+<ResponseField name="device" type="int*" required>
+  Output pointer that receives the CUDA device index bound to this communicator at initialization time.
+</ResponseField>
+
+---
+
+## `ncclCommUserRank`
+
+Returns the rank index associated with the communicator in its clique.
+
+```c
+ncclResult_t ncclCommUserRank(const ncclComm_t comm, int* rank);
+```
+
+<ParamField path="comm" type="const ncclComm_t" required>
+  A valid communicator handle.
+</ParamField>
+
+<ResponseField name="rank" type="int*" required>
+  Output pointer that receives the zero-based rank index of this communicator within its clique.
+</ResponseField>
+
+---
+
+## `ncclCommGetAsyncError`
+
+Polls the communicator for any asynchronous error that has occurred since the last check. Use this in a loop when operating in non-blocking (`blocking = 0`) mode or after `ncclCommFinalize` to wait for quiescence.
+
+```c
+ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t *asyncError);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  A valid communicator handle.
+</ParamField>
+
+<ResponseField name="asyncError" type="ncclResult_t*" required>
+  Output pointer that receives the current asynchronous status of the communicator. A value of `ncclSuccess` means all queued operations have completed successfully; `ncclInProgress` means operations are still running; any other value indicates a failure.
+</ResponseField>
+
+<Note>
+  Typical polling pattern for non-blocking communicators:
+
+  ```c
+  ncclResult_t async;
+  do {
+    ncclCommGetAsyncError(comm, &async);
+  } while (async == ncclInProgress);
+  ```
+</Note>
+
+---
+
+## `ncclGetVersion`
+
+Returns the version code of the NCCL library currently in use. The version is encoded as an integer using the `NCCL_VERSION` macro formula.
+
+```c
+ncclResult_t ncclGetVersion(int *version);
+```
+
+<ResponseField name="version" type="int*" required>
+  Output pointer that receives the `NCCL_VERSION_CODE` integer for the loaded library.
+</ResponseField>
+
+**`NCCL_VERSION` macro:**
+
+```c
+#define NCCL_VERSION(X, Y, Z) \
+  (((X) <= 2 && (Y) <= 8) ? (X) * 1000 + (Y) * 100 + (Z) \
+                           : (X) * 10000 + (Y) * 100 + (Z))
+```
+
+For NCCL 2.9 and later, the encoding is `MAJOR * 10000 + MINOR * 100 + PATCH`. For earlier versions (MAJOR ≤ 2 and MINOR ≤ 8) the encoding is `MAJOR * 1000 + MINOR * 100 + PATCH`. Use this macro to construct version constants for compile-time comparisons against `NCCL_VERSION_CODE`.
+
+---
+
+## `ncclGetErrorString`
+
+Returns a human-readable string describing the given `ncclResult_t` error code. The returned pointer points to a static string and must not be freed.
+
+```c
+const char* ncclGetErrorString(ncclResult_t result);
+```
+
+<ParamField path="result" type="ncclResult_t" required>
+  An `ncclResult_t` value to look up.
+</ParamField>
+
+<ResponseField name="return value" type="const char*">
+  A null-terminated static string describing `result`. Valid for the lifetime of the process.
+</ResponseField>
+
+---
+
+## `ncclGetLastError`
+
+Returns the human-readable message for the last error that occurred on the given communicator. Provides more context than `ncclGetErrorString` for diagnosing communicator-specific failures. The returned pointer is valid until the next NCCL call on any communicator.
+
+```c
+const char* ncclGetLastError(ncclComm_t comm);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator whose last error message should be retrieved. Pass `NULL` to retrieve the last error message not associated with any specific communicator.
+</ParamField>
+
+<ResponseField name="return value" type="const char*">
+  A null-terminated string containing the last error message for `comm`, or an empty string if no error has occurred.
+</ResponseField>
+
+<Warning>
+  The returned string pointer may be invalidated by the next NCCL call. Copy the string if you need to preserve it beyond the immediate logging statement.
+</Warning>

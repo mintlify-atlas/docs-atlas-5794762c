@@ -1,0 +1,301 @@
+---
+title: "NCCL communicators: creation, configuration, and lifecycle"
+description: "A communicator groups a set of GPU ranks into a collective clique. Learn how to create, configure, split, grow, shrink, and destroy NCCL communicators."
+---
+
+A communicator (`ncclComm_t`) is the central object in every NCCL program. It represents a group of GPU ranks that can exchange data with one another through collective or point-to-point operations. Before any data movement can occur, every participating rank must join a communicator by calling one of the initialization functions. Once initialized, the communicator handle is passed to every NCCL operation and determines which set of GPUs participates.
+
+## Core types
+
+`ncclComm_t` is an opaque pointer to an internal communicator structure. You never inspect or modify it directly — you only pass it to NCCL functions.
+
+`ncclUniqueId` is a 128-byte token that identifies a specific communicator clique. One rank generates the ID, distributes it out-of-band (via MPI broadcast, shared memory, a socket, etc.), and then every rank passes it to `ncclCommInitRank`. This rendezvous mechanism allows NCCL to connect ranks that live in separate processes or nodes.
+
+```c
+#define NCCL_UNIQUE_ID_BYTES 128
+typedef struct { char internal[NCCL_UNIQUE_ID_BYTES]; } ncclUniqueId;
+```
+
+## Creation methods
+
+NCCL provides three primary initialization functions. Choose based on your process model.
+
+<Tabs>
+  <Tab title="Single process (ncclCommInitAll)">
+    The simplest approach — one function call initializes all communicators for every GPU visible in the current process. No out-of-band coordination is needed.
+
+    ```c
+    // comms: pre-allocated array of ncclComm_t, length ndev
+    // ndev:  number of communicators to create
+    // devlist: device IDs to use (NULL = use devices 0..ndev-1)
+    ncclResult_t ncclCommInitAll(ncclComm_t* comm, int ndev, const int* devlist);
+    ```
+
+    Full example:
+
+    ```c
+    int num_gpus;
+    cudaGetDeviceCount(&num_gpus);
+
+    ncclComm_t *comms = malloc(num_gpus * sizeof(ncclComm_t));
+    int        *devlist = malloc(num_gpus * sizeof(int));
+    for (int i = 0; i < num_gpus; i++) devlist[i] = i;
+
+    // Creates one communicator per GPU in a single call
+    ncclCommInitAll(comms, num_gpus, devlist);
+    ```
+  </Tab>
+  <Tab title="Multi-process (ncclCommInitRank)">
+    For multi-threaded or multi-process deployments, each rank calls `ncclCommInitRank` concurrently after receiving the shared `ncclUniqueId`.
+
+    ```c
+    // comm:    output communicator handle
+    // nranks:  total number of ranks in the clique
+    // commId:  shared unique ID (generated once, broadcast to all)
+    // rank:    this rank's index (0 to nranks-1)
+    ncclResult_t ncclCommInitRank(ncclComm_t* comm, int nranks,
+                                  ncclUniqueId commId, int rank);
+    ```
+
+    MPI example — rank 0 generates and broadcasts the ID:
+
+    ```c
+    ncclUniqueId nccl_id;
+    if (mpi_rank == 0)
+        ncclGetUniqueId(&nccl_id);
+    MPI_Bcast(&nccl_id, NCCL_UNIQUE_ID_BYTES, MPI_CHAR, 0, MPI_COMM_WORLD);
+
+    ncclComm_t comm;
+    ncclCommInitRank(&comm, mpi_size, nccl_id, mpi_rank);
+    ```
+
+    Pthread example — the main thread generates the ID, then each thread calls `ncclCommInitRank` with its own rank:
+
+    ```c
+    // Main thread:
+    ncclUniqueId commId;
+    ncclGetUniqueId(&commId);
+
+    // Each pthread (thread_id = rank index):
+    ncclCommInitRank(&comms[thread_id], num_gpus, commId, thread_id);
+    ```
+  </Tab>
+  <Tab title="With config (ncclCommInitRankConfig)">
+    To apply a custom `ncclConfig_t`, use `ncclCommInitRankConfig`. The config must be initialized with `NCCL_CONFIG_INITIALIZER` before setting individual fields.
+
+    ```c
+    ncclResult_t ncclCommInitRankConfig(ncclComm_t* comm, int nranks,
+                                        ncclUniqueId commId, int rank,
+                                        ncclConfig_t* config);
+    ```
+
+    ```c
+    ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
+    config.blocking = 0;       // non-blocking init
+    config.minCTAs  = 2;
+    config.maxCTAs  = 8;
+
+    ncclCommInitRankConfig(&comm, nranks, commId, rank, &config);
+    ```
+  </Tab>
+</Tabs>
+
+## Communicator configuration
+
+`ncclConfig_t` controls per-communicator behavior. Always start from `NCCL_CONFIG_INITIALIZER` so that unset fields default to NCCL's built-in values; uninitialized configs produce an error.
+
+```c
+typedef struct ncclConfig_v22800 {
+  /* Internal — do not modify */
+  size_t       size;
+  unsigned int magic;
+  unsigned int version;
+  /* User-configurable fields */
+  int          blocking;
+  int          cgaClusterSize;
+  int          minCTAs;
+  int          maxCTAs;
+  const char  *netName;
+  int          splitShare;
+  int          trafficClass;
+  const char  *commName;
+  int          collnetEnable;
+  int          CTAPolicy;
+  int          shrinkShare;
+  int          nvlsCTAs;
+  int          nChannelsPerNetPeer;
+  int          nvlinkCentricSched;
+  int          graphUsageMode;
+  int          numRmaCtx;
+  int          maxP2pPeers;
+} ncclConfig_t;
+
+#define NCCL_CONFIG_INITIALIZER { sizeof(ncclConfig_t), NCCL_API_MAGIC, \
+  NCCL_VERSION_CODE, NCCL_CONFIG_UNDEF_INT, ... }
+```
+
+Key fields:
+
+| Field | Description |
+|---|---|
+| `blocking` | `1` (default) — initialization blocks until complete. `0` — returns `ncclInProgress`; poll with `ncclCommGetAsyncError`. |
+| `cgaClusterSize` | Cooperative Group Array cluster size hint for H100+. |
+| `minCTAs` / `maxCTAs` | Minimum and maximum number of CUDA thread blocks NCCL may use. |
+| `netName` | Force a specific network plugin by name (e.g., `"IB"`, `"Socket"`). |
+| `splitShare` | When `1`, child communicators created via `ncclCommSplit` share resources with the parent. |
+| `shrinkShare` | When `1`, communicators created via `ncclCommShrink` share resources with the parent. |
+| `commName` | Human-readable label for debugging. |
+| `CTAPolicy` | `NCCL_CTA_POLICY_DEFAULT`, `NCCL_CTA_POLICY_EFFICIENCY`, or `NCCL_CTA_POLICY_ZERO`. |
+| `nvlsCTAs` | Number of CTAs for NVLink SHARP operations. |
+| `nChannelsPerNetPeer` | Network channels per peer for network-transport collectives. |
+| `maxP2pPeers` | Maximum number of peers for point-to-point operations. |
+
+## Scalable initialization
+
+For very large communicators (thousands of ranks), `ncclCommInitRankScalable` accepts multiple `ncclUniqueId` values — up to one per rank — to parallelize the bootstrap handshake and reduce initialization time.
+
+```c
+ncclResult_t ncclCommInitRankScalable(ncclComm_t* newcomm, int nranks,
+                                      int myrank, int nId,
+                                      ncclUniqueId* commIds,
+                                      ncclConfig_t* config);
+```
+
+The number and order of IDs must be identical across every rank.
+
+## Splitting communicators
+
+`ncclCommSplit` creates one or more new communicators from an existing one. Ranks sharing the same `color` value end up in the same child communicator; `key` controls the rank ordering within each child. Use `NCCL_SPLIT_NOCOLOR` to exclude a rank from all child communicators.
+
+```c
+ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key,
+                            ncclComm_t *newcomm, ncclConfig_t* config);
+```
+
+```c
+// Split into two groups: even ranks vs odd ranks
+int color = (my_rank % 2 == 0) ? 0 : 1;
+int key   = my_rank;
+
+ncclComm_t sub_comm;
+ncclCommSplit(comm, color, key, &sub_comm, NULL);
+// NULL config inherits the parent communicator's configuration
+```
+
+<Note>
+All ranks in the parent communicator must call `ncclCommSplit` collectively, even ranks that use `NCCL_SPLIT_NOCOLOR`.
+</Note>
+
+## Less-common operations
+
+<AccordionGroup>
+  <Accordion title="Shrink — removing ranks">
+    `ncclCommShrink` produces a new communicator that excludes a specified list of ranks. Remaining ranks are renumbered to fill the gap.
+
+    ```c
+    ncclResult_t ncclCommShrink(ncclComm_t comm,
+                                 int* excludeRanksList,
+                                 int  excludeRanksCount,
+                                 ncclComm_t* newcomm,
+                                 ncclConfig_t* config,
+                                 int shrinkFlags);
+    ```
+
+    `shrinkFlags` accepts `NCCL_SHRINK_DEFAULT` (shrink after in-flight operations finish) or `NCCL_SHRINK_ABORT` (terminate ongoing operations first, then shrink).
+  </Accordion>
+
+  <Accordion title="Grow — adding new ranks">
+    Growing a communicator requires two steps: the root rank generates a grow-specific ID with `ncclCommGetUniqueId`, distributes it out-of-band to the new ranks, then all existing and new ranks call `ncclCommGrow`.
+
+    ```c
+    // Constraints on ncclCommGetUniqueId:
+    // - Only one unconsumed UID at a time
+    // - Each UID can only be used once
+    ncclResult_t ncclCommGetUniqueId(ncclComm_t comm, ncclUniqueId* uniqueId);
+
+    // Parameter usage:
+    // Existing non-root:  comm=old_comm, uniqueId=NULL,  rank=-1
+    // Existing root:      comm=old_comm, uniqueId=&id,   rank=-1
+    // New ranks:          comm=NULL,     uniqueId=&id,   rank=assigned
+    ncclResult_t ncclCommGrow(ncclComm_t comm, int nRanks,
+                               const ncclUniqueId* uniqueId, int rank,
+                               ncclComm_t* newcomm, ncclConfig_t* config);
+    ```
+  </Accordion>
+
+  <Accordion title="Suspend and resume">
+    Suspending a communicator releases its dynamically allocated GPU memory, freeing device memory for other workloads. The communicator cannot be used while suspended.
+
+    ```c
+    // flags: NCCL_SUSPEND_MEM — release dynamic GPU memory allocations
+    ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags);
+
+    // Restores all previously released resources
+    ncclResult_t ncclCommResume(ncclComm_t comm);
+    ```
+
+    Memory statistics are available via `ncclCommMemStats` using the `ncclCommMemStat_t` enum (`ncclStatGpuMemSuspend`, `ncclStatGpuMemSuspended`, `ncclStatGpuMemPersist`, `ncclStatGpuMemTotal`).
+  </Accordion>
+
+  <Accordion title="Revoke — emergency stop">
+    `ncclCommRevoke` stops all in-flight operations and marks the communicator as `ncclInProgress`. Once quiescent, management operations (destroy, split, shrink) can proceed. Note that `ncclCommFinalize` is invalid after a revoke.
+
+    ```c
+    // revokeFlags must be NCCL_REVOKE_DEFAULT (0)
+    ncclResult_t ncclCommRevoke(ncclComm_t comm, int revokeFlags);
+    ```
+  </Accordion>
+
+  <Accordion title="Buffer registration">
+    Registering a CUDA buffer with a communicator enables zero-copy transfers by allowing NCCL to access the buffer directly without staging copies through internal buffers.
+
+    ```c
+    ncclResult_t ncclCommRegister(const ncclComm_t comm, void* buff,
+                                   size_t size, void** handle);
+    ncclResult_t ncclCommDeregister(const ncclComm_t comm, void* handle);
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Communicator lifecycle
+
+Every communicator must be finalized and destroyed after use. Finalization flushes in-flight operations and marks the communicator as `ncclInProgress`; destruction frees the remaining local resources.
+
+<Steps>
+  <Step title="Finalize">
+    Flush all issued communications. The call returns immediately; the communicator transitions to `ncclInProgress` until all operations on all ranks complete.
+
+    ```c
+    ncclCommFinalize(comm);
+    ```
+  </Step>
+  <Step title="Destroy">
+    Free remaining local resources. Safe to call once `ncclCommGetAsyncError` returns `ncclSuccess` (or immediately after `ncclCommFinalize` when operating in blocking mode).
+
+    ```c
+    ncclCommDestroy(comm);
+    ```
+  </Step>
+</Steps>
+
+For emergency teardown when operations must be abandoned, call `ncclCommAbort` instead. It releases resources and cancels any operations that might still be running on the device.
+
+```c
+ncclResult_t ncclCommAbort(ncclComm_t comm);
+```
+
+## Querying communicator state
+
+```c
+// Number of ranks in the communicator
+ncclCommCount(comm, &count);
+
+// CUDA device index assigned to this communicator
+ncclCommCuDevice(comm, &device);
+
+// This rank's index within the communicator
+ncclCommUserRank(comm, &rank);
+
+// Check for asynchronous errors
+ncclCommGetAsyncError(comm, &asyncError);
+```

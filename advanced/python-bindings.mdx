@@ -1,0 +1,222 @@
+---
+title: "Python bindings for NCCL: getting started with nccl4py"
+description: "Install nccl4py to access NCCL collectives from Python, with a high-level Communicator API and optional low-overhead Cython bindings for Cython extensions."
+---
+
+`nccl4py` provides Python access to NCCL collective and point-to-point operations. It ships two layers: a high-level `Communicator` class in `nccl.core` with Pythonic argument handling, and low-level Cython declarations in `nccl.bindings` for zero-overhead integration from Cython extensions. Both layers target the same underlying NCCL shared library.
+
+## Requirements
+
+- **CUDA Toolkit**: 12.x or 13.x
+- **NCCL library**: matching the CUDA version (`nvidia-nccl-cu12` or `nvidia-nccl-cu13`)
+- **Python**: 3.10 or later
+
+Set `CUDA_HOME` before building or installing so the build system can locate CUDA headers and libraries:
+
+```bash
+export CUDA_HOME=/usr/local/cuda  # adjust to your installation
+```
+
+## Installation
+
+<Tabs>
+  <Tab title="pip (editable)">
+    Install from the `nccl4py` directory in the NCCL source tree. Choose the CUDA variant that matches your toolkit:
+
+    ```bash
+    cd bindings/nccl4py
+
+    # CUDA 12.x
+    pip install -e .[cu12]
+
+    # CUDA 13.x
+    pip install -e .[cu13]
+    ```
+  </Tab>
+  <Tab title="uv + Makefile">
+    The Makefile automates CUDA version detection and builds Cython extensions:
+
+    ```bash
+    # Install uv (if not already installed)
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+
+    cd bindings/nccl4py
+
+    # Create dev environment and install
+    make dev
+
+    # Build sdist and wheel
+    make build
+
+    # Clean build artifacts
+    make clean
+    ```
+
+    The Makefile reads `$CUDA_HOME`, detects the CUDA version, and selects the correct `cu12` or `cu13` dependency automatically.
+  </Tab>
+  <Tab title="manual build">
+    Build distribution packages without `uv`:
+
+    ```bash
+    cd bindings/nccl4py
+
+    python -m venv .venv
+    source .venv/bin/activate
+
+    pip install -e .[cu12]   # or .[cu13]
+
+    pip install build
+    python -m build
+    # Output: build/dist/nccl4py-*.tar.gz and nccl4py-*.whl
+    ```
+  </Tab>
+</Tabs>
+
+## Basic usage
+
+The `Communicator` class in `nccl.core` wraps the NCCL C API with Python-friendly argument types.
+
+### Single-process multi-GPU (init_all)
+
+`Communicator.init_all()` creates one communicator per visible GPU from a single process:
+
+```python
+from nccl.core.communicator import Communicator
+from nccl.core.typing import RedOp
+
+# Initialize communicators for all visible GPUs
+comms = Communicator.init_all()  # one Communicator per device
+
+# Use the communicator on device 0
+comm = comms[0]
+print(comm)  # <Communicator: rank=0/4, device=0, ptr=0x...>
+
+# Clean up
+for c in comms:
+    c.finalize()
+    c.destroy()
+```
+
+### Multi-process initialization (init)
+
+For MPI or multi-process workloads, generate a `UniqueId` on rank 0 and share it before calling `Communicator.init()` on each rank:
+
+```python
+from nccl.core.communicator import Communicator
+from nccl.core.utils import UniqueId
+
+# --- On rank 0 ---
+uid = UniqueId.generate()
+# broadcast uid to all other ranks via MPI or your preferred mechanism
+
+# --- On every rank (nranks, rank, uid come from your launcher) ---
+comm = Communicator.init(nranks=nranks, rank=rank, unique_id=uid)
+```
+
+### Running a collective
+
+`Communicator.allreduce` accepts any buffer specification that exposes a CUDA pointer and element count:
+
+```python
+import numpy as np
+import cupy as cp
+from nccl.core.typing import RedOp
+
+# Allocate GPU buffers (any DLPack-compatible array works)
+sendbuf = cp.ones(1024, dtype=cp.float32) * rank
+recvbuf = cp.zeros(1024, dtype=cp.float32)
+
+# AllReduce sum across all ranks
+comm.allreduce(sendbuf, recvbuf, op=RedOp.Sum)
+
+# Synchronize the default stream
+cp.cuda.get_current_stream().synchronize()
+```
+
+### Buffer registration from Python
+
+The `Communicator` class exposes `register_buffer` and `register_window` for advanced use:
+
+```python
+# Register a buffer for zero-copy collectives
+handle = comm.register_buffer(sendbuf)
+
+# ... run collectives as normal ...
+
+# Deregister when done (also called automatically on destroy)
+handle.close()
+```
+
+## Cython bindings
+
+For Cython extensions that need direct access to NCCL functions with minimal overhead, import the `cynccl` declarations:
+
+```python
+# In a .pyx file
+from nccl.bindings cimport cynccl
+```
+
+The `cynccl.pxd` declaration file is included in the package distribution. It exposes the full NCCL C API as `cdef` functions — no GIL required — including collectives, communicator lifecycle, window registration, and the device API structures.
+
+<CodeGroup>
+
+```python example.pyx
+# example.pyx — direct Cython call to ncclAllReduce
+from nccl.bindings cimport cynccl
+from libc.stdint cimport int64_t
+
+def run_allreduce(int64_t sendbuf_ptr, int64_t recvbuf_ptr,
+                  size_t count, int64_t comm_ptr, int64_t stream_ptr):
+    cdef cynccl.ncclResult_t ret
+    with nogil:
+        ret = cynccl.ncclAllReduce(
+            <void*>sendbuf_ptr,
+            <void*>recvbuf_ptr,
+            count,
+            cynccl.ncclFloat,
+            cynccl.ncclSum,
+            <cynccl.ncclComm_t>comm_ptr,
+            <cynccl.cudaStream_t>stream_ptr,
+        )
+    if ret != cynccl.ncclSuccess:
+        raise RuntimeError(f"ncclAllReduce failed: {ret}")
+```
+
+```bash setup.py
+# Build the Cython extension
+cython --cplus example.pyx
+python setup.py build_ext --inplace
+```
+
+</CodeGroup>
+
+<Note>
+The `cynccl` module provides `cdef` (not `def`) functions. They can only be called from Cython code, not from regular Python. Use `nccl.core.communicator.Communicator` from Python and `cynccl` from Cython.
+</Note>
+
+## Module structure
+
+```
+nccl/
+├── __init__.py           # Package root; exposes __version__
+├── _version.py
+├── bindings/
+│   ├── __init__.py       # Re-exports nccl.bindings.nccl
+│   ├── cynccl.pxd        # Cython declarations (cimport target)
+│   ├── cynccl.pyx        # Cython implementation
+│   ├── nccl.pxd
+│   └── nccl.pyx          # Python-callable wrappers
+└── core/
+    ├── communicator.py   # Communicator, NCCLConfig, WaitSignalDesc
+    ├── constants.py      # CTAPolicy, WindowFlag, CommShrinkFlag, ...
+    ├── memory.py         # NcclMemoryResource (cuda.core MemoryResource)
+    ├── buffer.py         # NcclBuffer resolution helpers
+    ├── group.py          # ncclGroupStart / ncclGroupEnd context manager
+    ├── resources.py      # RegisteredBufferHandle, RegisteredWindowHandle
+    └── typing.py         # NcclDataType, NcclRedOp, NcclBufferSpec, ...
+```
+
+## References
+
+- [NCCL documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/)
+- [NCCL repository](https://github.com/NVIDIA/nccl)

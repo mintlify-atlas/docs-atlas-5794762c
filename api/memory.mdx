@@ -1,0 +1,198 @@
+---
+title: "NCCL memory allocation and buffer registration"
+description: "Allocate NCCL-optimized GPU memory with ncclMemAlloc, register existing buffers for zero-copy transfers with ncclCommRegister, and query memory stats."
+---
+
+NCCL provides two complementary paths for making GPU memory available to collective and RMA operations. `ncclMemAlloc` allocates a new buffer using NCCL's internal allocator, which may satisfy platform-specific alignment and size granularity requirements that enable optimizations such as NVLink SHARP and symmetric-buffer collectives. If you already have GPU memory (e.g. allocated by PyTorch or another framework), `ncclCommRegister` registers it with the communicator so NCCL can perform zero-copy transfers without an intermediate staging buffer. Use `ncclMemAlloc` when starting from scratch; use `ncclCommRegister` when interoperating with an existing allocation.
+
+---
+
+## ncclMemAlloc
+
+Allocate a GPU buffer using NCCL's internal memory allocator. The actual
+allocated size may be larger than `size` to satisfy internal granularity
+requirements.
+
+```c
+ncclResult_t ncclMemAlloc(void** ptr, size_t size);
+```
+
+<ParamField path="ptr" type="void**" required>
+  On return, `*ptr` points to the newly allocated device memory. Free it with
+  `ncclMemFree`; do not pass it to `cudaFree`.
+</ParamField>
+
+<ParamField path="size" type="size_t" required>
+  Minimum number of bytes to allocate. The actual allocation may be larger.
+</ParamField>
+
+<Note>
+  Memory returned by `ncclMemAlloc` may already satisfy the alignment
+  requirements of `NCCL_WIN_REQUIRED_ALIGNMENT` (4096 bytes), making it
+  suitable for window registration with `NCCL_WIN_COLL_SYMMETRIC` without
+  extra alignment padding.
+</Note>
+
+---
+
+## ncclMemFree
+
+Free memory previously allocated by `ncclMemAlloc`.
+
+```c
+ncclResult_t ncclMemFree(void* ptr);
+```
+
+<ParamField path="ptr" type="void*" required>
+  Pointer returned by a prior `ncclMemAlloc` call. Passing a pointer obtained
+  from `cudaMalloc` or any other allocator produces undefined behavior.
+</ParamField>
+
+<Warning>
+  Do not call `cudaFree` on memory obtained from `ncclMemAlloc`. Always use
+  `ncclMemFree` to release NCCL-allocated buffers.
+</Warning>
+
+---
+
+## ncclCommRegister
+
+Register an existing GPU buffer with a communicator to enable zero-copy
+transfers. NCCL maps the buffer into its internal transport layer so that
+collective and point-to-point operations can access it directly, avoiding
+copies through an intermediate NCCL staging buffer.
+
+```c
+ncclResult_t ncclCommRegister(
+    const ncclComm_t comm,
+    void*            buff,
+    size_t           size,
+    void**           handle
+);
+```
+
+<ParamField path="comm" type="const ncclComm_t" required>
+  Communicator to register the buffer with. The registration is valid only for
+  operations on this communicator.
+</ParamField>
+
+<ParamField path="buff" type="void*" required>
+  Device pointer to an existing CUDA buffer (e.g. from `cudaMalloc`,
+  `ncclMemAlloc`, or a framework allocator).
+</ParamField>
+
+<ParamField path="size" type="size_t" required>
+  Size in bytes of the buffer to register.
+</ParamField>
+
+<ParamField path="handle" type="void**" required>
+  On return, `*handle` holds an opaque registration handle. Pass this to
+  `ncclCommDeregister` to release the registration.
+</ParamField>
+
+<Note>
+  Registration is a collective operation when the communicator was initialized
+  in blocking mode. All ranks in the communicator must call `ncclCommRegister`
+  for the same logical buffer (by address on their own device) before any rank
+  can use it in a zero-copy collective.
+</Note>
+
+---
+
+## ncclCommDeregister
+
+Release a buffer registration previously obtained from `ncclCommRegister`.
+
+```c
+ncclResult_t ncclCommDeregister(
+    const ncclComm_t comm,
+    void*            handle
+);
+```
+
+<ParamField path="comm" type="const ncclComm_t" required>
+  Communicator on which the buffer was registered.
+</ParamField>
+
+<ParamField path="handle" type="void*" required>
+  Opaque handle returned by `ncclCommRegister`. After this call the handle is
+  invalid and must not be used.
+</ParamField>
+
+<Warning>
+  All in-flight NCCL operations using the registered buffer must complete
+  before calling `ncclCommDeregister`. Deregistering an active buffer produces
+  undefined behavior.
+</Warning>
+
+---
+
+## ncclMemAlloc vs ncclCommRegister
+
+| Scenario | Recommended API |
+|---|---|
+| No existing allocation; want best NCCL performance | `ncclMemAlloc` + `ncclMemFree` |
+| Buffer already allocated by CUDA or a framework | `ncclCommRegister` + `ncclCommDeregister` |
+| Need window registration with `NCCL_WIN_COLL_SYMMETRIC` | `ncclMemAlloc` (alignment already satisfied) |
+| Integrating with PyTorch, JAX, or similar | `ncclCommRegister` on the existing tensor storage |
+
+---
+
+## ncclCommMemStats
+
+Query GPU memory statistics tracked by a communicator.
+
+```c
+ncclResult_t ncclCommMemStats(
+    ncclComm_t       comm,
+    ncclCommMemStat_t stat,
+    uint64_t*        value
+);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator to query.
+</ParamField>
+
+<ParamField path="stat" type="ncclCommMemStat_t" required>
+  The statistic to retrieve. See `ncclCommMemStat_t` below.
+</ParamField>
+
+<ParamField path="value" type="uint64_t*" required>
+  On return, contains the requested statistic value. Units and semantics depend
+  on `stat`.
+</ParamField>
+
+### ncclCommMemStat_t
+
+```c
+typedef enum {
+    ncclStatGpuMemSuspend   = 0,
+    ncclStatGpuMemSuspended = 1,
+    ncclStatGpuMemPersist   = 2,
+    ncclStatGpuMemTotal     = 3
+} ncclCommMemStat_t;
+```
+
+| Value                      | Integer | Description                                                                    |
+| -------------------------- | ------- | ------------------------------------------------------------------------------ |
+| `ncclStatGpuMemSuspend`    | `0`     | Bytes of GPU memory that are currently allocated and eligible to be released by `ncclCommSuspend`. |
+| `ncclStatGpuMemSuspended`  | `1`     | Suspension state: `0` = active (memory is live), `1` = suspended (memory has been released). |
+| `ncclStatGpuMemPersist`    | `2`     | Bytes of GPU memory that are allocated and **cannot** be released by suspend (persistent allocations). |
+| `ncclStatGpuMemTotal`      | `3`     | Total bytes of GPU memory currently tracked by NCCL for this communicator (`ncclStatGpuMemSuspend` + `ncclStatGpuMemPersist`). |
+
+#### Example: log memory before and after suspend
+
+```c
+uint64_t totalBefore, totalAfter, suspended;
+
+NCCLCHECK(ncclCommMemStats(comm, ncclStatGpuMemTotal, &totalBefore));
+NCCLCHECK(ncclCommSuspend(comm, NCCL_SUSPEND_MEM));
+NCCLCHECK(ncclCommMemStats(comm, ncclStatGpuMemTotal, &totalAfter));
+NCCLCHECK(ncclCommMemStats(comm, ncclStatGpuMemSuspended, &suspended));
+
+printf("Before: %llu bytes, After: %llu bytes, Suspended: %s\n",
+       (unsigned long long)totalBefore,
+       (unsigned long long)totalAfter,
+       suspended ? "yes" : "no");
+```

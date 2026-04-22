@@ -1,0 +1,120 @@
+---
+title: "Build NCCL from source: compile with CUDA and make"
+description: "Compile NCCL 2.30.3 from source using make, with options to target specific GPU architectures and customize the build output directory."
+---
+
+Building NCCL from source lets you target the exact GPU architectures present in your system and link against any CUDA toolkit version you choose. The build system is make-based and produces a shared library plus headers in a self-contained output directory. If you prefer pre-built packages, see [Install NCCL on Linux](/getting-started/install).
+
+## Prerequisites
+
+Before building you need:
+
+- **CUDA Toolkit** — install from [developer.nvidia.com/cuda-downloads](https://developer.nvidia.com/cuda-downloads). The build system auto-detects `nvcc` on `PATH` or via `CUDA_HOME`.
+- **gcc / g++** — any version that supports C++14 (C++17 required for CUDA 13+).
+- **GNU Make** — version 3.82 or later.
+
+## Build steps
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/NVIDIA/nccl.git
+    cd nccl
+    ```
+  </Step>
+
+  <Step title="Run the build">
+    ```bash
+    make -j src.build
+    ```
+
+    Output is written to `build/` by default. The directory contains:
+
+    ```
+    build/
+    ├── include/
+    │   └── nccl.h
+    └── lib/
+        ├── libnccl.so
+        ├── libnccl.so.2
+        └── libnccl_static.a
+    ```
+  </Step>
+
+  <Step title="Verify the build">
+    ```bash
+    ls build/lib/
+    ```
+
+    You should see `libnccl.so`, `libnccl.so.2`, and `libnccl_static.a`.
+  </Step>
+</Steps>
+
+## Build options
+
+### Custom CUDA installation path
+
+If CUDA is not installed at the default `/usr/local/cuda`, pass `CUDA_HOME` on the make command line:
+
+```bash
+make -j src.build CUDA_HOME=/opt/cuda-12.8
+```
+
+### Custom output directory
+
+Set `BUILDDIR` to change where compiled artifacts are written:
+
+```bash
+make -j src.build BUILDDIR=/opt/nccl/build
+```
+
+### Target specific GPU architectures
+
+By default, NCCL compiles for all supported architectures, which increases build time and binary size. To target only the GPUs in your system, override `NVCC_GENCODE`:
+
+<CodeGroup>
+
+```bash Hopper (H100) only
+make -j src.build NVCC_GENCODE="-gencode=arch=compute_90,code=sm_90"
+```
+
+```bash Ampere (A100) only
+make -j src.build NVCC_GENCODE="-gencode=arch=compute_80,code=sm_80"
+```
+
+```bash Turing + Ampere
+make -j src.build NVCC_GENCODE="-gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80"
+```
+
+</CodeGroup>
+
+The architecture codes used in `makefiles/common.mk` are:
+
+| GPU generation | Compute capability | GENCODE flag |
+| --- | --- | --- |
+| Pascal | sm_60, sm_61 | `compute_60,code=sm_60` |
+| Volta | sm_70 | `compute_70,code=sm_70` |
+| Turing | sm_75 | `compute_75,code=sm_75` |
+| Ampere | sm_80 | `compute_80,code=sm_80` |
+| Hopper | sm_90 | `compute_90,code=sm_90` |
+| Blackwell | sm_100, sm_120 | `compute_100,code=sm_100` |
+
+<Tip>
+  Compiling for a single architecture can cut build time by 80% or more on a multi-core machine.
+</Tip>
+
+### All make targets
+
+| Target | Description |
+| --- | --- |
+| `src.build` | Compile the NCCL shared and static libraries (default) |
+| `src.install` | Install headers and libraries under `PREFIX` (default: `/usr/local`) |
+| `pkg.debian.build` | Build a Debian `.deb` package |
+| `pkg.redhat.build` | Build a Red Hat `.rpm` package |
+| `pkg.txz.build` | Build an OS-agnostic `.txz` tarball |
+| `examples` | Build the bundled example programs (requires `src.build` first) |
+| `clean` | Remove all build artifacts |
+
+## Next steps
+
+Once the library is built, link your application against `build/lib/libnccl.so` and include `build/include/nccl.h`. To run your first collective, follow the [Quickstart](/getting-started/quickstart).

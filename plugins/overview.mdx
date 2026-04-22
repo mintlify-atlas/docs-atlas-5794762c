@@ -1,0 +1,69 @@
+---
+title: "NCCL plugin system: net and tuner plugins"
+description: "NCCL supports two plugin types: net plugins for custom network transports and tuner plugins for algorithm selection, each loaded as a shared library at runtime."
+---
+
+NCCL exposes a plugin system that lets you replace or augment two core subsystems without recompiling NCCL itself. Network transport plugins let you integrate custom or proprietary network stacks, decoupling the NCCL binary from the networking code so any CUDA version can pair with any network stack version. Tuner plugins give you fine-grained control over NCCL's internal algorithm and protocol selection by modifying the cost tables NCCL uses when deciding how to execute each collective operation.
+
+## Plugin types
+
+<CardGroup cols={2}>
+  <Card title="Network transport plugin" icon="network-wired" href="/plugins/net-plugin">
+    Implement a custom network transport by providing the `ncclNet_v11` interface as a shared library (`libnccl-net.so`). Covers RDMA registration, asynchronous send/receive, connection management, and optional in-network collectives via `collNet`.
+  </Card>
+  <Card title="Performance tuner plugin" icon="sliders" href="/plugins/tuner-plugin">
+    Override NCCL's algorithm and protocol selection by implementing the `ncclTuner_t` interface. Modify cost tables per collective type, message size, and topology without touching NCCL source code.
+  </Card>
+</CardGroup>
+
+## How plugins are loaded
+
+Both plugin types are delivered as shared libraries (`.so` files) that NCCL discovers and loads dynamically at initialization time using `dlopen`. The plugin must be on a path that the dynamic linker can find—either through `LD_LIBRARY_PATH` or a standard system library path.
+
+### Net plugin loading
+
+NCCL looks for `libnccl-net.so` by default. The `NCCL_NET_PLUGIN` environment variable changes the library name NCCL searches for:
+
+```bash
+# Load libnccl-net-mynet.so instead of libnccl-net.so
+export NCCL_NET_PLUGIN=mynet
+```
+
+It is recommended to ship the library as `libnccl-net-<name>.so` and provide a `libnccl-net.so` symlink pointing to it, so users can switch between installed plugins by setting `NCCL_NET_PLUGIN`.
+
+### Tuner plugin loading
+
+Set `NCCL_TUNER_PLUGIN` to the plugin name, library filename, or an absolute path:
+
+```bash
+export NCCL_TUNER_PLUGIN=example
+export NCCL_TUNER_PLUGIN=libnccl-tuner-example.so
+export NCCL_TUNER_PLUGIN=/path/to/your/plugin/libnccl-tuner-example.so
+```
+
+Also add the plugin directory to `LD_LIBRARY_PATH` when using a relative name:
+
+```bash
+export LD_LIBRARY_PATH=/path/to/your/plugin:$LD_LIBRARY_PATH
+```
+
+## Environment variables
+
+| Variable | Plugin type | Purpose |
+|---|---|---|
+| `NCCL_NET_PLUGIN` | Net | Suffix appended to `libnccl-net-` to select which net plugin library to load |
+| `NCCL_NET` | Net | Select a specific network implementation by its `name` field (not the library name) |
+| `NCCL_TUNER_PLUGIN` | Tuner | Name, filename, or absolute path of the tuner plugin library to load |
+| `LD_LIBRARY_PATH` | Both | Standard dynamic linker search path; must include the directory containing the plugin `.so` |
+| `NCCL_DEBUG` | Both | Set to `INFO` to enable verbose NCCL logging including plugin activity |
+| `NCCL_DEBUG_SUBSYS` | Both | Filter debug output; use `TUNING` for tuner plugin messages |
+
+## Struct versioning
+
+Each plugin type uses versioned structs (for example `ncclNet_v11` and `ncclTunerPlugin_v4`). The version number in the exported symbol name is how NCCL determines compatibility with the loaded library.
+
+<Note>
+Plugins are encouraged to export multiple versioned symbols so that a single compiled plugin can support a range of NCCL versions. NCCL will look for the newest version it knows about and fall back to older versions if the newest is absent.
+</Note>
+
+When building a plugin, copy the relevant versioned header definitions into your plugin's own include directory rather than depending on NCCL's internal headers directly. The `plugins/net/example/nccl/` and `plugins/tuner/example/` directories in the NCCL repository demonstrate this pattern.

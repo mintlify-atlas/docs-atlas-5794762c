@@ -1,0 +1,364 @@
+---
+title: "Building a custom NCCL network transport plugin"
+description: "Implement the ncclNet_v11 interface in a libnccl-net.so shared library to add custom network transports—InfiniBand, RoCE, or proprietary fabrics—to NCCL."
+---
+
+NCCL network plugins let you integrate any network transport—InfiniBand, RoCE, proprietary fabrics, or simulated networks—without modifying NCCL itself. The plugin is compiled as a shared library named `libnccl-net.so` (or `libnccl-net-<name>.so`) and exposes one or more versioned `ncclNet_vX` structs filled with function pointers. NCCL loads the library at initialization, selects the newest compatible struct version, and calls your functions for all network operations.
+
+## Library structure and naming
+
+The plugin shared library must export at least one `ncclNet_vX` symbol. To support multiple NCCL versions from a single binary, export several versioned symbols:
+
+```c
+// Exported symbols NCCL will look for
+ncclNet_v11_t ncclNet_v11 = { ... };  // newest
+ncclNet_v10_t ncclNet_v10 = { ... };  // older fallback
+```
+
+Name the library `libnccl-net-<name>.so` and provide a `libnccl-net.so` symlink:
+
+```bash
+# Build output
+libnccl-net-mynet.so
+
+# Symlink for default discovery
+ln -s libnccl-net-mynet.so libnccl-net.so
+```
+
+Set `NCCL_NET_PLUGIN` to select a specific plugin when multiple are installed:
+
+```bash
+export NCCL_NET_PLUGIN=mynet   # loads libnccl-net-mynet.so
+```
+
+<Note>
+`NCCL_NET_PLUGIN` changes which library file is loaded. `NCCL_NET` selects among implementations by their `name` field when a single library exposes multiple network backends.
+</Note>
+
+## The ncclNet_v11 struct
+
+Every function your plugin exposes is registered through the `ncclNet_t` typedef. Copy this definition into your plugin's own headers rather than depending on NCCL internal headers directly.
+
+```c
+typedef struct {
+  // Name of the network (mainly for logs)
+  const char* name;
+  // Initialize the network.
+  ncclResult_t (*init)(void** ctx, uint64_t commId, ncclNetCommConfig_v11_t* config,
+                       ncclDebugLogger_t logFunction, ncclProfilerCallback_t profFunction);
+  // Return the number of adapters.
+  ncclResult_t (*devices)(int* ndev);
+  // Get various device properties.
+  ncclResult_t (*getProperties)(int dev, ncclNetProperties_v11_t* props);
+  // Create a receiving object and provide a handle to connect to it.
+  ncclResult_t (*listen)(void* ctx, int dev, void* handle, void** listenComm);
+  // Connect to a handle and return a sending comm object for that peer.
+  ncclResult_t (*connect)(void* ctx, int dev, void* handle, void** sendComm,
+                          ncclNetDeviceHandle_v11_t** sendDevComm);
+  // Finalize connection establishment after remote peer has called connect.
+  ncclResult_t (*accept)(void* listenComm, void** recvComm,
+                         ncclNetDeviceHandle_v11_t** recvDevComm);
+  // Register/Deregister memory. Comm can be either a sendComm or a recvComm.
+  ncclResult_t (*regMr)(void* comm, void* data, size_t size, int type, void** mhandle);
+  /* DMA-BUF support */
+  ncclResult_t (*regMrDmaBuf)(void* comm, void* data, size_t size, int type,
+                               uint64_t offset, int fd, void** mhandle);
+  ncclResult_t (*deregMr)(void* comm, void* mhandle);
+  // Asynchronous send to a peer.
+  ncclResult_t (*isend)(void* sendComm, void* data, size_t size, int tag,
+                        void* mhandle, void* pHandle, void** request);
+  // Asynchronous recv from a peer.
+  ncclResult_t (*irecv)(void* recvComm, int n, void** data, size_t* sizes, int* tags,
+                        void** mhandles, void** pHandles, void** request);
+  // Flush to make data received with NCCL_PTR_CUDA visible to the GPU.
+  ncclResult_t (*iflush)(void* recvComm, int n, void** data, int* sizes,
+                         void** mhandles, void** request);
+  // Test whether a request is complete.
+  ncclResult_t (*test)(void* request, int* done, int* sizes);
+  // Close and free send/recv comm objects.
+  ncclResult_t (*closeSend)(void* sendComm);
+  ncclResult_t (*closeRecv)(void* recvComm);
+  ncclResult_t (*closeListen)(void* listenComm);
+  // Copy mhandle to a dptr usable by device code.
+  ncclResult_t (*getDeviceMr)(void* comm, void* mhandle, void** dptr_mhandle);
+  // Notify the plugin that a recv has completed by the device.
+  ncclResult_t (*irecvConsumed)(void* recvComm, int n, void* request);
+  // Virtual NIC APIs.
+  ncclResult_t (*makeVDevice)(int* d, ncclNetVDeviceProps_t* props);
+} ncclNet_t;
+```
+
+## Operation flow
+
+<Steps>
+  <Step title="Initialize">
+    NCCL calls `init` immediately after finding the plugin symbol. Your plugin discovers devices and allocates top-level state. If `init` does not return `ncclSuccess`, NCCL falls back to its built-in network.
+  </Step>
+  <Step title="Enumerate devices">
+    NCCL calls `devices` to learn how many network adapters are available, then calls `getProperties` once per device to read topology and capability metadata.
+  </Step>
+  <Step title="(Optional) Create virtual devices">
+    If NIC fusion is requested, NCCL calls `makeVDevice` to merge physical devices into a single virtual NIC. Set this function pointer to `NULL` if your plugin does not support NIC fusion.
+  </Step>
+  <Step title="Establish connections">
+    NCCL calls `listen` on the receiver side to obtain a `listenComm` and a `handle`. The handle is exchanged out-of-band, then NCCL calls `connect` on the sender and `accept` on the receiver, retrying each until they return non-`NULL` comm objects.
+  </Step>
+  <Step title="Register memory">
+    Before any data transfer, NCCL calls `regMr` (or `regMrDmaBuf` for DMA-BUF buffers) on every buffer that will be used for communication. The returned `mhandle` is passed back on every send, receive, flush, and deregister call.
+  </Step>
+  <Step title="Transfer data">
+    NCCL posts sends with `isend` and receives with `irecv`, then polls `test` on the returned request handles until `done` is set to `1`. After a CUDA-pointer receive completes, NCCL may call `iflush` to ensure the GPU sees the written data.
+  </Step>
+  <Step title="Close connections">
+    When a connection is no longer needed, NCCL calls `closeSend`, `closeRecv`, and `closeListen` to release the associated comm objects.
+  </Step>
+</Steps>
+
+## API function reference
+
+<AccordionGroup>
+  <Accordion title="name">
+    A constant character string identifying this network implementation. Used in all NCCL log output, especially when `NCCL_DEBUG=INFO` is set. Setting `NCCL_NET=<name>` forces NCCL to use the implementation with this exact name.
+  </Accordion>
+
+  <Accordion title="init">
+    Called once per communicator immediately after the plugin symbol is found. Use this function to discover network devices and verify they are usable.
+
+    ```c
+    ncclResult_t init(void** ctx, uint64_t commId,
+                      ncclNetCommConfig_v11_t* config,
+                      ncclDebugLogger_t logFunction,
+                      ncclProfilerCallback_t profFunction);
+    ```
+
+    - `ctx` — Output. Return an opaque context pointer that is passed to `listen` and `connect`. Each context is uniquely associated with one communicator via `commId`.
+    - `commId` — Unique identifier for the communicator being initialized.
+    - `config` — Per-communicator configuration, including `trafficClass` for QoS selection (default `-1`).
+    - `logFunction` — NCCL logging callback. Wire it up for consistent log output:
+
+    ```c
+    #define WARN(...) logFunction(NCCL_LOG_WARN, NCCL_ALL, __FILE__, __LINE__, __VA_ARGS__)
+    #define INFO(FLAGS, ...) logFunction(NCCL_LOG_INFO, (FLAGS), __func__, __LINE__, __VA_ARGS__)
+    ```
+
+    - `profFunction` — NCCL profiler callback for recording plugin-defined events.
+
+    If `init` returns anything other than `ncclSuccess`, NCCL will not use the plugin.
+  </Accordion>
+
+  <Accordion title="devices">
+    Returns the total number of available network adapters.
+
+    ```c
+    ncclResult_t devices(int* ndev);
+    ```
+
+    `ndev` must be greater than zero. If no usable device is present, return a non-success code from `init` rather than returning zero here.
+  </Accordion>
+
+  <Accordion title="getProperties">
+    Returns properties for device index `dev`. These values drive NCCL's topology detection and flow optimization.
+
+    ```c
+    ncclResult_t getProperties(int dev, ncclNetProperties_v11_t* props);
+    ```
+
+    Key fields in `ncclNetProperties_v11_t`:
+
+    | Field | Description |
+    |---|---|
+    | `name` | Human-readable name used in logs |
+    | `pciPath` | Path to the PCI device directory under `/sys` (e.g. `/sys/class/infiniband/mlx5_0/device`). Set to `NULL` for virtual interfaces. |
+    | `guid` | Identifies NICs sharing the same fabric port. Devices with equal GUIDs are not used concurrently. |
+    | `ptrSupport` | `NCCL_PTR_HOST`, `NCCL_PTR_CUDA`, or `NCCL_PTR_DMABUF` flags indicating which pointer types the NIC accepts. |
+    | `regIsGlobal` | Set to `1` if registrations on a loopback connection remain valid on real connections (supports `ncclCommRegister` prefetching). |
+    | `forceFlush` | Set to `1` to force NCCL to call `iflush` on every receive, regardless of PCI topology. |
+    | `speed` | Port speed in Mbps (10⁶ bits/s). |
+    | `port` | Port number for multi-port NICs sharing a single PCI slot. |
+    | `latency` | Network latency in microseconds, used to tune tree-vs-ring algorithm selection. |
+    | `maxComms` | Maximum number of simultaneous connections. |
+    | `maxRecvs` | Maximum number of buffers in a grouped `irecv` call. |
+    | `netDeviceType` | Device networking support: `NCCL_NET_DEVICE_HOST` or `NCCL_NET_DEVICE_UNPACK`. |
+    | `maxP2pBytes` | Maximum payload size for point-to-point operations. NCCL will chunk larger operations. |
+    | `maxCollBytes` | Maximum payload size for collective operations. |
+  </Accordion>
+
+  <Accordion title="listen">
+    Creates a listening endpoint on the receiver side and returns a handle the sender will use to connect.
+
+    ```c
+    ncclResult_t listen(void* ctx, int dev, void* handle, void** listenComm);
+    ```
+
+    - `ctx` — The context returned by `init`.
+    - `dev` — Device index to listen on.
+    - `handle` — Caller-provided buffer of `NCCL_NET_HANDLE_MAXSIZE` bytes. Fill this with whatever the sender needs to reach you.
+    - `listenComm` — Output. Must never be `NULL` on success (unlike `connect` and `accept`).
+
+    This call must not block.
+  </Accordion>
+
+  <Accordion title="connect">
+    Initiates a connection from the sender side using the handle obtained from the receiver's `listen` call.
+
+    ```c
+    ncclResult_t connect(void* ctx, int dev, void* handle,
+                         void** sendComm,
+                         ncclNetDeviceHandle_v11_t** sendDevComm);
+    ```
+
+    - `sendComm` — Output. Set to `NULL` and return `ncclSuccess` if the connection is not yet established. NCCL will call `connect` again until `sendComm != NULL`.
+    - `sendDevComm` — Optional device-offload handle. Ignore if your plugin does not support device-side networking.
+
+    The `trafficClass` field in the config passed to `init` can be used to apply QoS to this connection.
+  </Accordion>
+
+  <Accordion title="accept">
+    Finalizes the connection on the receiver side.
+
+    ```c
+    ncclResult_t accept(void* listenComm, void** recvComm,
+                        ncclNetDeviceHandle_v11_t** recvDevComm);
+    ```
+
+    - `recvComm` — Output. Set to `NULL` and return `ncclSuccess` if the sender has not connected yet. NCCL will retry.
+    - `recvDevComm` — Optional device-offload handle. May be ignored.
+  </Accordion>
+
+  <Accordion title="regMr">
+    Registers a memory buffer before it can be used in `isend`, `irecv`, or `iflush`.
+
+    ```c
+    ncclResult_t regMr(void* comm, void* data, size_t size, int type, void** mhandle);
+    ```
+
+    - `comm` — Either a `sendComm` or `recvComm`.
+    - `type` — `NCCL_PTR_HOST` for host memory, `NCCL_PTR_CUDA` for GPU memory.
+    - `mhandle` — Output opaque registration handle. NCCL passes this back on every subsequent operation involving this buffer.
+  </Accordion>
+
+  <Accordion title="regMrDmaBuf">
+    Alternative to `regMr` used when the plugin advertises `NCCL_PTR_DMABUF` support in `ptrSupport`. Set to `NULL` if DMA-BUF is not supported.
+
+    ```c
+    ncclResult_t regMrDmaBuf(void* comm, void* data, size_t size, int type,
+                              uint64_t offset, int fd, void** mhandle);
+    ```
+
+    - `offset` — Byte offset within the DMA-BUF file descriptor.
+    - `fd` — DMA-BUF file descriptor.
+  </Accordion>
+
+  <Accordion title="deregMr">
+    Releases a registration created by either `regMr` or `regMrDmaBuf`.
+
+    ```c
+    ncclResult_t deregMr(void* comm, void* mhandle);
+    ```
+  </Accordion>
+
+  <Accordion title="isend">
+    Posts an asynchronous send operation.
+
+    ```c
+    ncclResult_t isend(void* sendComm, void* data, size_t size, int tag,
+                       void* mhandle, void* pHandle, void** request);
+    ```
+
+    - `tag` — Used to match this send to one buffer of a multi-receive `irecv`. Set to `0` if the plugin does not support multi-receive.
+    - `pHandle` — Opaque handle for network-defined events (may be `NULL`).
+    - `request` — Output. Set to `NULL` if the operation cannot be posted now; NCCL will retry.
+
+    Each `sendComm` must be able to track up to `NCCL_NET_MAX_REQUESTS * maxRecvs` concurrent requests.
+  </Accordion>
+
+  <Accordion title="irecv">
+    Posts an asynchronous receive, optionally grouped (multi-receive).
+
+    ```c
+    ncclResult_t irecv(void* recvComm, int n, void** data, size_t* sizes, int* tags,
+                       void** mhandles, void** pHandles, void** request);
+    ```
+
+    - `n` — Number of receive buffers in this grouped receive (up to `maxRecvs`).
+    - `tags` — Per-buffer tags matching the corresponding `isend` tag values.
+    - `request` — Output. A single request handle covers all `n` buffers. Set to `NULL` if the operation cannot be posted; NCCL will retry.
+
+    Receive buffer sizes may be larger than the matching send size. The reverse (receive smaller than send) is an error. When NCCL uses `LL` or `LL128` protocols it sets `request` to `NCCL_NET_OPTIONAL_RECV_COMPLETION` before calling `irecv`, indicating the plugin may complete the request immediately if desired.
+
+    Operations on a given connection must complete in the order they were posted; tags are used only to distribute data within the first queued multi-receive, not for out-of-order matching.
+  </Accordion>
+
+  <Accordion title="iflush">
+    Issues a flush operation after a CUDA-pointer receive to guarantee the GPU can read the newly written data.
+
+    ```c
+    ncclResult_t iflush(void* recvComm, int n, void** data, int* sizes,
+                        void** mhandles, void** request);
+    ```
+
+    Returns a request that must be polled with `test`. This function is only called when NCCL determines a flush is necessary (e.g., non-coherent PCI topologies), unless `forceFlush` is set in `getProperties`.
+  </Accordion>
+
+  <Accordion title="test">
+    Polls an outstanding request from `isend`, `irecv`, or `iflush`.
+
+    ```c
+    ncclResult_t test(void* request, int* done, int* sizes);
+    ```
+
+    - `done` — Set to `1` when the operation is complete.
+    - `sizes` — On completion, contains the actual byte count(s) transferred. For a multi-receive with `n` buffers, fill `n` entries.
+
+    Once `done` is `1`, NCCL will never call `test` on that request again (until the slot is reused by a new `isend`/`irecv`).
+  </Accordion>
+
+  <Accordion title="closeSend / closeRecv / closeListen">
+    Release resources associated with a comm object.
+
+    ```c
+    ncclResult_t closeSend(void* sendComm);
+    ncclResult_t closeRecv(void* recvComm);
+    ncclResult_t closeListen(void* listenComm);
+    ```
+
+    Called when the corresponding connection or listening endpoint is no longer needed.
+  </Accordion>
+
+  <Accordion title="makeVDevice">
+    Creates a virtual NIC by fusing multiple physical devices. Used for NIC fusion (aggregating bandwidth across multiple adapters behind a single logical interface).
+
+    ```c
+    ncclResult_t makeVDevice(int* d, ncclNetVDeviceProps_t* props);
+    ```
+
+    - `props` — Specifies the list of physical device indices to merge.
+    - `d` — Output. The index at which the new virtual device is accessible.
+
+    Set this function pointer to `NULL` if your plugin does not support NIC fusion.
+  </Accordion>
+</AccordionGroup>
+
+## In-network collectives (collNet)
+
+Plugins can optionally provide a `collNet` struct implementing in-network collective operations. When present, NCCL's `collNet` algorithm can use it to accelerate inter-node reductions in `AllReduce` by performing the reduction inside the network fabric rather than at the endpoints.
+
+The `collNet` struct is versioned alongside `ncclNet` and shares many of the same function signatures, making it straightforward to implement both from a common code base. It is entirely optional: if your network hardware does not support in-network computation, simply do not export the `collNet` symbol.
+
+## Error codes
+
+All plugin functions return `ncclResult_t`. Return `ncclSuccess` on success. For failures, use the most specific applicable code:
+
+| Code | When to use |
+|---|---|
+| `ncclSystemError` | A Linux kernel or system library call failed (network hardware errors, syscall failures). The most common error code for net plugins. |
+| `ncclInternalError` | NCCL core is using the plugin incorrectly—for example, allocating more requests than allowed or passing an invalid argument. |
+| `ncclInvalidUsage` | A user-visible error such as misconfiguration or a size mismatch between send and receive. |
+| `ncclInvalidArgument` | Generally not used by plugins; argument validation is expected to happen in NCCL core. |
+| `ncclUnhandledCudaError` | A CUDA call failed. Rare for net plugins that do not directly use CUDA. |
+
+## Headers management
+
+<Tip>
+Copy the `ncclNet_vX` definitions you intend to support into your plugin's own `nccl/` include directory. The `plugins/net/example/nccl/` directory in the NCCL repository provides `net_vX.h` files for each supported API version along with `err.h` for error codes. This approach lets you build against a stable, plugin-local header set rather than against NCCL's internal headers.
+</Tip>

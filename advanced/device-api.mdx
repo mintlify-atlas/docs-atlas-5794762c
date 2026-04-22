@@ -1,0 +1,249 @@
+---
+title: "Device API: inter-GPU communication inside CUDA kernels"
+description: "Use ncclDevCommCreate to run inter-GPU collectives directly from CUDA kernels, fusing compute and communication without returning to the host."
+---
+
+The NCCL device API lets CUDA kernels initiate and complete inter-GPU communication without returning control to the host. Instead of launching a separate NCCL kernel from the CPU, your own kernel performs the collective inline — reading peer buffers through LSA (Load Store Access) pointers or writing to remote ranks through GIN (GPU-Initiated Networking) puts. This eliminates host-device synchronization round-trips and enables true compute-communication fusion for iterative algorithms.
+
+Before using the device API, verify that your communicator supports it:
+
+```cpp
+ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
+NCCLCHECK(ncclCommQueryProperties(comm, &props));
+
+if (!props.deviceApiSupport) {
+    printf("ERROR: communicator does not support Device API!\n");
+}
+// For GIN-based examples
+if (props.ginType == NCCL_GIN_TYPE_NONE) {
+    printf("ERROR: communicator does not support GIN!\n");
+}
+// For pure-LSA examples, all ranks must be in one team
+if (props.nLsaTeams != 1) {
+    printf("ERROR: expected 1 LSA team for pure LSA example!\n");
+}
+```
+
+## Device communicator creation
+
+A device communicator (`ncclDevComm`) is a device-side structure that grants kernel threads access to NCCL resources. Create it on the host with `ncclDevCommCreate` after declaring the resources your kernels will need in `ncclDevCommRequirements`:
+
+```cpp
+ncclDevComm devComm;
+ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+
+// Set requirements — example for LSA-based AllReduce
+reqs.lsaBarrierCount = NCCL_DEVICE_CTA_COUNT;
+
+NCCLCHECK(ncclDevCommCreate(comm, &reqs, &devComm));
+```
+
+All device API examples also require symmetric memory windows registered with `NCCL_WIN_COLL_SYMMETRIC`. See [Symmetric memory windows](/advanced/symmetric-memory) for allocation and registration details.
+
+## Available examples
+
+Three worked examples ship in `docs/examples/06_device_api/`. Each builds with `make` and accepts `MPI=1` for multi-node runs.
+
+<AccordionGroup>
+  <Accordion title="01_allreduce_lsa — AllReduce with LSA barriers">
+    **Pattern:** GPU kernel performs AllReduce using LSA barriers for cross-GPU synchronization and `ncclGetLsaPointer` for direct peer memory access.
+
+    **Use case:** Single-node AllReduce with custom reduction logic, or fusing reduction with preceding/following compute steps.
+
+    ### Host-side setup
+
+    Create a device communicator with one LSA barrier per thread block:
+
+    ```cpp
+    ncclDevComm devComm;
+    ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    // Allocate one barrier per CTA we intend to launch
+    reqs.lsaBarrierCount = NCCL_DEVICE_CTA_COUNT;
+
+    NCCLCHECK(ncclDevCommCreate(comm, &reqs, &devComm));
+
+    // Register symmetric windows for device-side peer access
+    NCCLCHECK(ncclCommWindowRegister(comm, d_sendbuff, size_bytes,
+                                     &send_win, NCCL_WIN_COLL_SYMMETRIC));
+    NCCLCHECK(ncclCommWindowRegister(comm, d_recvbuff, size_bytes,
+                                     &recv_win, NCCL_WIN_COLL_SYMMETRIC));
+
+    simpleAllReduceKernel<<<NCCL_DEVICE_CTA_COUNT, NCCL_DEVICE_THREADS_PER_CTA,
+                            0, stream>>>(send_win, 0, recv_win, 0, count, devComm);
+    ```
+
+    ### Device-side: LSA barriers
+
+    Each thread block selects its own barrier by `blockIdx.x`, so blocks progress independently:
+
+    ```cpp
+    ncclLsaBarrierSession<ncclCoopCta> bar {
+        ncclCoopCta(),
+        devComm, ncclTeamLsa(devComm), devComm.lsaBarrier,
+        blockIdx.x  // barrier index matches CTA index
+    };
+    // Acquire: wait until all ranks are ready
+    bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
+
+    // Direct peer memory read
+    float* peerPtr = (float*)ncclGetLsaPointer(sendwin, sendoffset, peer);
+
+    // Release: signal completion before next kernel can proceed
+    bar.sync(ncclCoopCta(), cuda::memory_order_release);
+    ```
+
+    ### Build and run
+
+    ```bash
+    cd docs/examples/06_device_api/01_allreduce_lsa
+    make
+    ./allreduce_lsa
+    # or with N threads:
+    NTHREADS=4 ./allreduce_lsa
+    ```
+
+    <Warning>
+    LSA requires GPUs connected by NVLink or PCIe with P2P access enabled. On nodes where GPUs communicate only through the CPU interconnect, symmetric memory will not be supported. Use `CUDA_VISIBLE_DEVICES` to select NVLink-connected GPUs.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="02_alltoall_gin — Pure GIN AlltoAll">
+    **Pattern:** GPU kernel performs AlltoAll using GPU-Initiated Networking (GIN) for all peers. No LSA involvement — all data travels over the network.
+
+    **Use case:** Multi-node AlltoAll where LSA is unavailable, or when measuring baseline network performance.
+
+    ### Host-side setup
+
+    Configure GIN barriers, signals, and full connectivity:
+
+    ```cpp
+    ncclDevComm devComm;
+    ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    reqs.worldGinBarrierCount = NCCL_DEVICE_CTA_COUNT;
+    reqs.ginSignalCount       = NCCL_DEVICE_CTA_COUNT;
+    reqs.ginConnectionType    = NCCL_GIN_CONNECTION_FULL;
+
+    NCCLCHECK(ncclDevCommCreate(comm, &reqs, &devComm));
+    ```
+
+    ### Device-side: GIN barriers and put operations
+
+    ```cpp
+    // Acquire: ensure all ranks are ready before exchange
+    ncclGinBarrierSession<ncclCoopCta> bar {
+        ncclCoopCta(), gin, ncclTeamTagWorld(), blockIdx.x };
+    bar.sync(ncclCoopCta(), cuda::memory_order_acquire,
+             ncclGinFenceLevel::Relaxed);
+
+    // One-sided puts — each thread handles a subset of destination ranks
+    const size_t size = count * sizeof(T);
+    for (int r = tid; r < devComm.nRanks; r += nthreads) {
+        gin.put(ncclTeamWorld(devComm), r,
+                recvwin, recvoffset + devComm.rank * size,
+                sendwin, sendoffset + r * size,
+                size, ncclGin_SignalInc{signalIndex});
+    }
+
+    // Wait for all incoming puts, then flush and release
+    int receivingCta = (devComm.rank % nthreads) / blockDim.x;
+    if (blockIdx.x == receivingCta)
+        gin.waitSignal(ncclCoopCta(), signalIndex,
+                       signalValue + devComm.nRanks);
+
+    gin.flush(ncclCoopCta());
+    bar.sync(ncclCoopCta(), cuda::memory_order_release,
+             ncclGinFenceLevel::Relaxed);
+    ```
+
+    ### Build and run
+
+    ```bash
+    cd docs/examples/06_device_api/02_alltoall_gin
+    make
+    NTHREADS=2 ./alltoall_gin
+    # MPI multi-node:
+    make MPI=1
+    mpirun -np 2 ./alltoall_gin
+    ```
+  </Accordion>
+
+  <Accordion title="03_alltoall_hybrid — Hybrid LSA + GIN AlltoAll">
+    **Pattern:** GPU kernel classifies peers as local (LSA team) or remote (GIN), then uses the optimal communication path for each.
+
+    **Use case:** Multi-node AlltoAll where some peers share NVLink (intra-node) and others do not (inter-node). Achieves lower latency than pure GIN and avoids the topology restriction of pure LSA.
+
+    ### Host-side setup
+
+    Configure both barrier types and GIN signals:
+
+    ```cpp
+    ncclDevComm devComm;
+    ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    reqs.barrierCount      = NCCL_DEVICE_CTA_COUNT;  // world-team barriers
+    reqs.ginSignalCount    = NCCL_DEVICE_CTA_COUNT;
+    reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+
+    NCCLCHECK(ncclDevCommCreate(comm, &reqs, &devComm));
+    ```
+
+    ### Device-side: peer classification and hybrid communication
+
+    ```cpp
+    // Classify peers
+    ncclTeam world = ncclTeamWorld(devComm);
+    ncclTeam lsa   = ncclTeamLsa(devComm);
+    const int startLsa = world.rank - lsa.rank;
+    const int lsaSize  = lsa.nRanks;
+
+    // GIN puts for all remote peers (before and after the LSA range)
+    for (int r = tid; r < startLsa; r += nthreads)
+        gin.put(world, r, recvwin, recvoffset + world.rank * size,
+                sendwin, sendoffset + r * size, size,
+                ncclGin_SignalInc{signalIndex});
+
+    for (int r = startLsa + lsaSize + tid; r < world.nRanks; r += nthreads)
+        gin.put(world, r, recvwin, recvoffset + world.rank * size,
+                sendwin, sendoffset + r * size, size,
+                ncclGin_SignalInc{signalIndex});
+
+    // Direct LSA writes for local peers
+    T* sendLocal = (T*)ncclGetLocalPointer(sendwin, sendoffset);
+    for (size_t offset = tid; offset < count; offset += nthreads)
+        for (int lp = 0; lp < lsa.nRanks; lp++) {
+            int wr = startLsa + lp;
+            T* recvPtr = (T*)ncclGetLsaPointer(recvwin, recvoffset, lp);
+            recvPtr[world.rank * count + offset] = sendLocal[wr * count + offset];
+        }
+    ```
+
+    ### Build and run
+
+    ```bash
+    cd docs/examples/06_device_api/03_alltoall_hybrid
+    make
+    NTHREADS=4 ./alltoall_hybrid
+    # MPI multi-node:
+    make MPI=1
+    mpirun -np 4 --hostfile hosts ./alltoall_hybrid
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Choosing the right example
+
+| Scenario | Recommended example |
+|---|---|
+| Single-node AllReduce, fuse with compute | `01_allreduce_lsa` |
+| Multi-node AlltoAll, all communication over network | `02_alltoall_gin` |
+| Multi-node AlltoAll, mixed local/remote peers | `03_alltoall_hybrid` |
+
+## When to use the device API
+
+- **Kernel-level communication** — collective results are available inside the same kernel without a host round-trip
+- **Low-latency scenarios** — eliminates host-device synchronization overhead for small to medium payloads
+- **Custom collectives** — implement non-standard reduction or exchange patterns not available in the host API
+- **Iterative algorithms** — repeated communication steps with minimal CPU involvement
+
+<Tip>
+The device API requires CUDA Compute Capability 7.0 or higher and GPUs connected via NVLink or PCIe with P2P support enabled for LSA operations.
+</Tip>

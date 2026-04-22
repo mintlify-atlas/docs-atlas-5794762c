@@ -1,0 +1,182 @@
+---
+title: "Symmetric memory windows for collective RMA operations"
+description: "Register collective-symmetric memory windows with ncclCommWindowRegister to unlock optimized protocols and one-sided RMA operations across ranks."
+---
+
+Symmetric memory windows allow NCCL to apply optimized collective protocols when all ranks present buffers with consistent layouts. The memory is allocated via NCCL's CUDA Virtual Memory Management (VMM)-backed allocator, then registered as a named window with `ncclCommWindowRegister`. Once registered, the window can be used with standard collectives for improved performance or with one-sided RMA calls (`ncclPutSignal`, `ncclSignal`, `ncclWaitSignal`) for producer-consumer workflows. Symmetric windows are also required by the device API.
+
+## Types and flags
+
+```c
+// Opaque window handle
+typedef struct ncclWindow_vidmem* ncclWindow_t;
+
+// Window registration flags
+#define NCCL_WIN_DEFAULT          0x00  // Plain registration
+#define NCCL_WIN_COLL_SYMMETRIC   0x01  // Collective-symmetric layout across all ranks
+#define NCCL_WIN_STRICT_ORDERING  0x02  // Enforce strict memory ordering for RMA
+
+// Required alignment for window buffers
+#define NCCL_WIN_REQUIRED_ALIGNMENT 4096
+```
+
+Use `NCCL_WIN_COLL_SYMMETRIC` when every rank registers a buffer of identical size at the same logical offset — the typical case for training. Add `NCCL_WIN_STRICT_ORDERING` when you need guaranteed ordering for RMA put operations.
+
+## Window registration and deregistration
+
+```c
+// Register a buffer as a memory window
+ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void* buff, size_t size,
+                                    ncclWindow_t* win, int winFlags);
+
+// Release the window registration
+ncclResult_t ncclCommWindowDeregister(ncclComm_t comm, ncclWindow_t win);
+
+// Retrieve the user pointer associated with a window
+ncclResult_t ncclWinGetUserPtr(ncclComm_t comm, ncclWindow_t win, void** outUserPtr);
+```
+
+Every rank in the communicator must call `ncclCommWindowRegister` with the same `winFlags` and the same `size`. Deregistration must occur before the buffer is freed or the communicator is destroyed.
+
+<Note>
+Buffers passed to `ncclCommWindowRegister` must be allocated with `ncclMemAlloc` (or otherwise mapped through CUDA VMM) and must be aligned to `NCCL_WIN_REQUIRED_ALIGNMENT` (4096 bytes).
+</Note>
+
+## Full example: AllReduce with symmetric windows
+
+The following is taken from `docs/examples/05_symmetric_memory/01_allreduce/main.cc`.
+
+<Steps>
+  <Step title="Allocate with ncclMemAlloc">
+    ```cpp
+    size_t count = 1024 * 1024; // 1M float elements
+    size_t size_bytes = count * sizeof(float);
+
+    void *d_sendbuff;
+    void *d_recvbuff;
+    NCCLCHECK(ncclMemAlloc(&d_sendbuff, size_bytes));
+    NCCLCHECK(ncclMemAlloc(&d_recvbuff, size_bytes));
+    ```
+  </Step>
+
+  <Step title="Register symmetric windows">
+    Every rank registers its own buffer. NCCL uses the symmetric layout to select optimized algorithms.
+
+    ```cpp
+    ncclWindow_t send_win;
+    ncclWindow_t recv_win;
+
+    NCCLCHECK(ncclCommWindowRegister(comm, d_sendbuff, size_bytes,
+                                     &send_win, NCCL_WIN_COLL_SYMMETRIC));
+    NCCLCHECK(ncclCommWindowRegister(comm, d_recvbuff, size_bytes,
+                                     &recv_win, NCCL_WIN_COLL_SYMMETRIC));
+    ```
+  </Step>
+
+  <Step title="Run the collective">
+    Pass the original buffer pointers to `ncclAllReduce`. NCCL uses the registered windows internally.
+
+    ```cpp
+    NCCLCHECK(ncclAllReduce(d_sendbuff, d_recvbuff, count, ncclFloat, ncclSum,
+                            comm, stream));
+    CUDACHECK(cudaStreamSynchronize(stream));
+    ```
+  </Step>
+
+  <Step title="Clean up in order">
+    Deregister windows before freeing device memory or destroying the communicator.
+
+    ```cpp
+    NCCLCHECK(ncclCommWindowDeregister(comm, send_win));
+    NCCLCHECK(ncclCommWindowDeregister(comm, recv_win));
+
+    NCCLCHECK(ncclMemFree(d_sendbuff));
+    NCCLCHECK(ncclMemFree(d_recvbuff));
+
+    NCCLCHECK(ncclCommFinalize(comm));
+    NCCLCHECK(ncclCommDestroy(comm));
+    ```
+  </Step>
+</Steps>
+
+## Build and run the example
+
+```bash
+# From docs/examples/05_symmetric_memory/
+make 01_allreduce
+
+cd 01_allreduce
+make
+./allreduce_sm
+```
+
+## One-sided RMA operations
+
+Symmetric windows also enable one-sided (RMA) communication without explicit receiver participation. The initiating rank writes data directly into a peer's registered window.
+
+### ncclPutSignal — write and notify
+
+```c
+ncclResult_t ncclPutSignal(
+    const void* localbuff,     // Local source buffer
+    size_t count,              // Number of elements to transfer
+    ncclDataType_t datatype,   // Element data type
+    int peer,                  // Target rank
+    ncclWindow_t peerWin,      // Peer's registered window
+    size_t peerWinOffset,      // Byte offset into peer's window
+    int sigIdx,                // Signal index
+    int ctx,                   // Context identifier
+    unsigned int flags,        // Reserved, must be 0
+    ncclComm_t comm,
+    cudaStream_t stream);
+```
+
+### ncclSignal — notify without data
+
+```c
+ncclResult_t ncclSignal(int peer, int sigIdx, int ctx,
+                        unsigned int flags, ncclComm_t comm, cudaStream_t stream);
+```
+
+### ncclWaitSignal — block until signals arrive
+
+```c
+typedef struct {
+    int opCnt;   // Number of signal operations to wait for
+    int peer;    // Source peer rank
+    int sigIdx;  // Signal index
+    int ctx;     // Context identifier
+} ncclWaitSignalDesc_t;
+
+ncclResult_t ncclWaitSignal(int nDesc, ncclWaitSignalDesc_t* signalDescs,
+                            ncclComm_t comm, cudaStream_t stream);
+```
+
+### RMA producer-consumer pattern
+
+```cpp
+// Producer rank: write data to peer rank 1's window, then send signal
+NCCLCHECK(ncclPutSignal(local_src, count, ncclFloat,
+                        /*peer=*/1, peer_win, /*offset=*/0,
+                        /*sigIdx=*/0, /*ctx=*/0, /*flags=*/0,
+                        comm, stream));
+
+// Consumer rank 1: wait for the signal from rank 0
+ncclWaitSignalDesc_t desc = { .opCnt = 1, .peer = 0, .sigIdx = 0, .ctx = 0 };
+NCCLCHECK(ncclWaitSignal(1, &desc, comm, stream));
+```
+
+<Warning>
+`ncclPutSignal`, `ncclSignal`, and `ncclWaitSignal` require the target buffer to be registered as a window with `ncclCommWindowRegister` before use. Calling them on unregistered memory results in undefined behavior.
+</Warning>
+
+## API summary
+
+| Function | Description |
+|---|---|
+| `ncclCommWindowRegister(comm, buff, size, win, flags)` | Register a buffer as a memory window |
+| `ncclCommWindowDeregister(comm, win)` | Release a window registration |
+| `ncclWinGetUserPtr(comm, win, outPtr)` | Retrieve the user pointer from a window |
+| `ncclPutSignal(...)` | One-sided write to peer window with signal |
+| `ncclSignal(peer, sigIdx, ctx, flags, comm, stream)` | Send a signal to a peer without data |
+| `ncclWaitSignal(nDesc, descs, comm, stream)` | Wait for one or more signals |

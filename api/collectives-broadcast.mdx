@@ -1,0 +1,107 @@
+---
+title: "ncclBroadcast and ncclBcast API reference"
+description: "API reference for NCCL broadcast operations: ncclBroadcast with explicit send/recv buffers, and the deprecated ncclBcast implicit in-place variant."
+---
+
+A broadcast operation copies data from a single root rank to all other ranks in the communicator. NCCL provides two interfaces: `ncclBroadcast`, the current API with explicit send and receive buffers, and `ncclBcast`, the deprecated in-place variant that uses a single buffer pointer for both roles.
+
+Each call enqueues the operation on the provided CUDA stream and returns immediately. Because inter-CPU synchronization may occur internally, each rank must call the function from a separate thread or process, or the calls must be wrapped in `ncclGroupStart`/`ncclGroupEnd`.
+
+---
+
+## ncclBroadcast
+
+Copies `count` elements from the root rank's `sendbuff` to every rank's `recvbuff`.
+
+```c
+ncclResult_t ncclBroadcast(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    int             root,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the source buffer. On the root rank this buffer holds the data to broadcast; on non-root ranks the value is ignored but must be a valid device pointer.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the destination buffer. On every rank (including root) this receives the broadcasted data. Must hold at least `count` elements of `datatype`.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to broadcast. Must be the same on all ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type (e.g. `ncclFloat32`, `ncclInt8`). Must match on all ranks.
+</ParamField>
+
+<ParamField path="root" type="int" required>
+  Rank (not CUDA device index) that provides the source data. All ranks must specify the same root value.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen if `sendbuff == recvbuff`. Both buffers must be at least `count * sizeof(datatype)` bytes.
+</Note>
+
+---
+
+## ncclBcast (deprecated)
+
+<Warning>
+  `ncclBcast` is deprecated. Use `ncclBroadcast` instead. `ncclBcast` uses a single buffer for both send and receive, making in-place operation implicit and providing no way to distinguish source from destination buffers.
+</Warning>
+
+Copies `count` elements from the root rank to all other ranks using a shared `buff` pointer. The operation is implicitly in-place: every rank passes the same buffer, which holds the source data on the root and receives the result on all other ranks.
+
+```c
+ncclResult_t ncclBcast(
+    void*           buff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    int             root,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="buff" type="void*" required>
+  Device pointer used as both the send buffer (on root) and the receive buffer (on all ranks). Must hold at least `count` elements of `datatype` on every rank.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to broadcast. Must be the same on all ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. Must match on all ranks.
+</ParamField>
+
+<ParamField path="root" type="int" required>
+  Rank (not CUDA device index) that provides the source data. All ranks must specify the same root value.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** This operation is always in-place. The same `buff` pointer serves as both source (root) and destination (all ranks). Migrate to `ncclBroadcast` with `sendbuff == recvbuff` for equivalent behavior.
+</Note>

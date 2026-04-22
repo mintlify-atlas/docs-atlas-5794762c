@@ -1,0 +1,337 @@
+---
+title: "NCCL environment variables: complete reference"
+description: "All NCCL runtime environment variables for debug logging, network selection, InfiniBand tuning, channel counts, GDR, and plugin configuration."
+---
+
+NCCL reads environment variables at initialization time to control its behavior without requiring recompilation. Variables are evaluated through the `ncclGetEnv` function (defined in `src/include/param.h`) which supports overriding via an optional env-plugin. All variable names are case-sensitive and must be set before any NCCL call is made.
+
+<Note>
+Most variables are read once during `ncclCommInitRank` or the first collective call. Setting them after initialization has no effect unless explicitly noted.
+</Note>
+
+## Debug and logging
+
+<AccordionGroup>
+  <Accordion title="NCCL_DEBUG">
+    Controls the verbosity of NCCL log output. Messages are written to `stderr` by default or to the file specified by `NCCL_DEBUG_FILE`.
+
+    | Value | Behavior |
+    |-------|----------|
+    | *(unset)* | No output |
+    | `VERSION` | Print the NCCL version string only |
+    | `WARN` | Errors and warnings |
+    | `INFO` | Initialization details, transport selection, and performance info |
+    | `ABORT` | Like `WARN` but aborts on error |
+    | `TRACE` | Per-operation verbose tracing (requires `ENABLE_TRACE` build flag) |
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    ```
+  </Accordion>
+
+  <Accordion title="NCCL_DEBUG_SUBSYS">
+    Comma-separated list of subsystems whose `INFO`/`TRACE` messages are shown. Only meaningful when `NCCL_DEBUG=INFO` or `TRACE`. Prefix with `^` to invert (exclude listed subsystems).
+
+    | Token | Subsystem |
+    |-------|-----------|
+    | `ALL` | Every subsystem |
+    | `INIT` | Communicator initialization |
+    | `COLL` | Collective operations |
+    | `P2P` | Point-to-point send/recv |
+    | `SHM` | Shared-memory transport |
+    | `NET` | Network transport |
+    | `GRAPH` | Topology graph search |
+    | `TUNING` | Algorithm and protocol selection |
+    | `ENV` | Environment variable reads |
+    | `ALLOC` | Memory allocation |
+    | `CALL` | Public API call tracing |
+    | `PROXY` | Proxy thread activity |
+    | `NVLS` | NVLink SHARP operations |
+    | `BOOTSTRAP` | Bootstrap network |
+    | `REG` | Buffer registration |
+    | `PROFILE` | Profiling |
+    | `RAS` | Reliability, availability, serviceability |
+    | `DESTROY` | Communicator teardown |
+
+    ```bash
+    # Show init and network messages only
+    export NCCL_DEBUG_SUBSYS=INIT,NET
+
+    # Show everything except CALL tracing
+    export NCCL_DEBUG_SUBSYS=^CALL
+    ```
+  </Accordion>
+
+  <Accordion title="NCCL_DEBUG_FILE">
+    Path to redirect debug output. Supports `%h` (hostname) and `%p` (PID) substitutions. The file is opened in write mode, truncating any existing content.
+
+    ```bash
+    # One file per process
+    export NCCL_DEBUG_FILE=/tmp/nccl-%h-%p.log
+    ```
+
+    Only takes effect when `NCCL_DEBUG` is set to `WARN` or higher.
+  </Accordion>
+
+  <Accordion title="NCCL_DEBUG_TIMESTAMP_LEVELS">
+    Comma-separated list of log levels that include a wall-clock timestamp. Defaults to `WARN`. Accepts the same level tokens as `NCCL_DEBUG`, plus `ALL`. Supports `^` inversion.
+
+    ```bash
+    export NCCL_DEBUG_TIMESTAMP_LEVELS=ALL
+    ```
+  </Accordion>
+
+  <Accordion title="NCCL_DEBUG_TIMESTAMP_FORMAT">
+    `strftime`-compatible format string for timestamps. Default is `[%F %T] ` (ISO date and time). The custom specifier `%Nf` (where N is 1–9) adds N digits of sub-second precision.
+
+    ```bash
+    # Millisecond timestamps
+    export NCCL_DEBUG_TIMESTAMP_FORMAT="[%F %T.%3f] "
+    ```
+  </Accordion>
+
+  <Accordion title="NCCL_WARN_ENABLE_DEBUG_INFO">
+    Set to `1` to automatically escalate the log level to `INFO` the first time a `WARN` message is emitted. Useful for capturing context around failures without permanently enabling verbose output.
+
+    ```bash
+    export NCCL_WARN_ENABLE_DEBUG_INFO=1
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Network interface and transport
+
+<AccordionGroup>
+  <Accordion title="NCCL_SOCKET_IFNAME">
+    Selects the network interface used for TCP/IP bootstrap and socket transport. Accepts a comma-separated list of interface name prefixes. Prefix with `^` to exclude interfaces.
+
+    ```bash
+    # Use interfaces starting with "eth"
+    export NCCL_SOCKET_IFNAME=eth
+
+    # Exclude loopback
+    export NCCL_SOCKET_IFNAME=^lo
+    ```
+
+    Defined in `src/misc/socket.cc:175`.
+  </Accordion>
+
+  <Accordion title="NCCL_NET">
+    Overrides the network implementation name selected by NCCL. Must match the `name` field of a registered `ncclNet_t` plugin. Takes precedence over `ncclCommConfig` `netName`.
+
+    ```bash
+    export NCCL_NET="IB"
+    export NCCL_NET="Socket"
+    ```
+
+    Defined in `src/init.cc:2007`.
+  </Accordion>
+
+  <Accordion title="NCCL_NET_PLUGIN">
+    Comma-separated list of external network plugin library name suffixes. NCCL loads `libnccl-net-<name>.so`. When unset, NCCL searches for `libnccl-net.so` and its versioned variants.
+
+    ```bash
+    export NCCL_NET_PLUGIN=mynet
+    # loads libnccl-net-mynet.so
+    ```
+
+    Defined in `src/plugin/net.cc:253`.
+  </Accordion>
+
+  <Accordion title="NCCL_TUNER_PLUGIN">
+    Name suffix of the tuner plugin library. NCCL loads `libnccl-tuner-<name>.so` to override algorithm and protocol selection.
+
+    ```bash
+    export NCCL_TUNER_PLUGIN=custom
+    # loads libnccl-tuner-custom.so
+    ```
+
+    Defined in `src/plugin/tuner.cc:58`.
+  </Accordion>
+
+  <Accordion title="NCCL_COMM_ID">
+    Specifies a `host:port` string for the bootstrap root. Used in scenarios where the standard NCCL unique ID exchange is not available (e.g., some MPI configurations).
+
+    ```bash
+    export NCCL_COMM_ID=192.168.1.1:12345
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Channel and thread tuning
+
+<AccordionGroup>
+  <Accordion title="NCCL_NTHREADS">
+    Number of CUDA threads per block for collective operations. When set to `-2` (default), NCCL selects the thread count automatically based on GPU architecture and operation type.
+
+    **Env name:** `NCCL_NTHREADS` — defined in `src/graph/tuning.cc:14`.
+  </Accordion>
+
+  <Accordion title="NCCL_MIN_NCHANNELS / NCCL_MAX_NCHANNELS">
+    Lower and upper bounds on the number of NCCL channels (rings/trees) created during initialization. Both default to `-2`, meaning NCCL chooses automatically.
+
+    ```bash
+    export NCCL_MIN_NCHANNELS=4
+    export NCCL_MAX_NCHANNELS=8
+    ```
+
+    Defined in `src/graph/connect.cc:326-327`.
+  </Accordion>
+
+  <Accordion title="NCCL_ALGO">
+    Selects the collective algorithm. Accepted values include `Tree`, `Ring`, `CollnetDirect`, `CollnetChain`, `NVLS`, `NVLSTree`. Primarily intended for debugging.
+
+    ```bash
+    export NCCL_ALGO=Ring
+    ```
+  </Accordion>
+
+  <Accordion title="NCCL_PROTO">
+    Selects the collective protocol: `Simple`, `LL`, or `LL128`. Primarily intended for debugging.
+
+    ```bash
+    export NCCL_PROTO=Simple
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## InfiniBand settings
+
+<AccordionGroup>
+  <Accordion title="NCCL_IB_HCA">
+    Selects which InfiniBand HCAs to use. Accepts a comma-separated list of device name prefixes or `mlx5_0:1` style port specifications. Prefix with `^` to exclude.
+
+    ```bash
+    export NCCL_IB_HCA=mlx5_0,mlx5_1
+    export NCCL_IB_HCA=^mlx5_2
+    ```
+
+    Defined in `src/transport/net_ib/init.cc:281`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_DISABLE">
+    Set to `1` to disable InfiniBand transport entirely and fall back to socket-based networking. Default: `0`.
+
+    ```bash
+    export NCCL_IB_DISABLE=1
+    ```
+
+    Defined in `src/transport/net_ib/init.cc:27`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_GID_INDEX">
+    GID table index used for RoCE connections. Default: `-1` (NCCL selects automatically).
+
+    ```bash
+    export NCCL_IB_GID_INDEX=3
+    ```
+
+    Defined in `src/transport/net_ib/connect.cc:12`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_TIMEOUT">
+    IB local ACK timeout in units of `4.096 µs × 2^value`. Default: `20`.
+
+    ```bash
+    export NCCL_IB_TIMEOUT=22
+    ```
+
+    Defined in `src/transport/net_ib/connect.cc:15`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_RETRY_CNT">
+    Number of times an IB request is retried before reporting an error. Default: `7`.
+
+    ```bash
+    export NCCL_IB_RETRY_CNT=7
+    ```
+
+    Defined in `src/transport/net_ib/connect.cc:16`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_SL">
+    InfiniBand service level for QP connections. Default: `-1` (OS default).
+
+    ```bash
+    export NCCL_IB_SL=0
+    ```
+
+    Defined in `src/transport/net_ib/connect.cc:19`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_TC">
+    Traffic class value used for IB connections. Default: `-1` (OS default).
+
+    Defined in `src/transport/net_ib/connect.cc:20`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_QPS_PER_CONNECTION">
+    Number of queue pairs to open per connection. Increasing this value can improve bandwidth on high-latency fabrics. Default: `1`.
+
+    ```bash
+    export NCCL_IB_QPS_PER_CONNECTION=4
+    ```
+
+    Defined in `src/transport/net_ib/connect.cc:56`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_PCI_RELAXED_ORDERING">
+    Enables PCIe relaxed ordering for InfiniBand RDMA. `0` = disabled, `1` = enabled, `2` = auto (default).
+
+    Defined in `src/transport/net_ib/init.cc:11`.
+  </Accordion>
+
+  <Accordion title="NCCL_IB_ADAPTIVE_ROUTING">
+    Enables InfiniBand adaptive routing. `-2` = auto (default), `0` = disabled, `1` = enabled.
+
+    Defined in `src/transport/net_ib/init.cc:12`.
+  </Accordion>
+</AccordionGroup>
+
+## Topology and GDR
+
+<AccordionGroup>
+  <Accordion title="NCCL_TOPO_FILE">
+    Path to an XML topology file that overrides NCCL's auto-detected topology. Used in virtualized or heterogeneous cluster environments.
+
+    ```bash
+    export NCCL_TOPO_FILE=/etc/nccl/topo.xml
+    ```
+
+    Defined in `src/graph/topo.cc:1530`.
+  </Accordion>
+
+  <Accordion title="NCCL_TOPO_DUMP_FILE">
+    Path where NCCL writes the detected topology as XML at init time. Useful for capturing the topology for offline analysis or creating a `NCCL_TOPO_FILE`.
+
+    ```bash
+    export NCCL_TOPO_DUMP_FILE=/tmp/nccl-topo.xml
+    ```
+
+    Defined in `src/init.cc:1086`.
+  </Accordion>
+
+  <Accordion title="NCCL_NET_GDR_READ">
+    Controls GPU Direct RDMA for read operations. `-2` = auto (default), `0` = disabled, `1` = enabled.
+
+    Defined in `src/graph/paths.cc:434`.
+  </Accordion>
+</AccordionGroup>
+
+## Build-time variables (examples)
+
+These variables apply when building the NCCL example programs in `docs/examples/`. They are not NCCL library runtime variables.
+
+| Variable | Description |
+|----------|-------------|
+| `NCCL_HOME` | Base directory of a local NCCL installation |
+| `MPI` | Set to `1` to build examples with MPI support |
+| `MPI_HOME` | Base directory of a non-standard MPI installation |
+| `CUDA_HOME` | Base directory of a non-standard CUDA installation |
+
+## Run-time variables (examples)
+
+| Variable | Description |
+|----------|-------------|
+| `NTHREADS` | Number of threads for threaded example programs; defaults to number of visible GPUs |
+| `CUDA_VISIBLE_DEVICES` | Comma-separated list of GPU indices exposed to the process |

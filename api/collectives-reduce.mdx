@@ -1,0 +1,146 @@
+---
+title: "ncclReduce: root-only reduction API reference"
+description: "API reference for ncclReduce, reducing data from all ranks to a single root, plus ncclRedOpCreatePreMulSum and ncclRedOpDestroy for custom operators."
+---
+
+`ncclReduce` applies a reduction operator across all ranks and delivers the result exclusively to the root rank. Unlike `ncclAllReduce`, non-root ranks do not receive the result. This makes it suitable when only one process needs the aggregated value, avoiding the extra communication cost of broadcasting the result back.
+
+Custom reduction operators extend NCCL's built-in set. `ncclRedOpCreatePreMulSum` creates a pre-multiply-then-sum operator, and `ncclRedOpDestroy` releases it when it is no longer needed.
+
+---
+
+## ncclReduce
+
+Reduces `count` elements from every rank's `sendbuff` using `op` and writes the result to the root rank's `recvbuff`.
+
+```c
+ncclResult_t ncclReduce(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    ncclRedOp_t     op,
+    int             root,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the input buffer on this rank. Must hold at least `count` elements of `datatype`.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the output buffer. On the root rank this receives the reduced result and must hold at least `count` elements of `datatype`. On non-root ranks this value is not used and may be `NULL`.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to reduce. Must be the same on all ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type (e.g. `ncclFloat32`, `ncclInt64`). Must match on all ranks.
+</ParamField>
+
+<ParamField path="op" type="ncclRedOp_t" required>
+  Reduction operator: `ncclSum`, `ncclProd`, `ncclMax`, `ncclMin`, `ncclAvg`, or a custom operator created with `ncclRedOpCreatePreMulSum`.
+</ParamField>
+
+<ParamField path="root" type="int" required>
+  The rank (not the CUDA device index) that will receive the reduced result. All ranks must specify the same root value.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen if `sendbuff == recvbuff` on the root rank. `recvbuff` may be `NULL` on all non-root ranks.
+</Note>
+
+---
+
+## Custom reduction operators
+
+NCCL allows applications to define custom reduction operators for use with collective calls. Currently one type is supported: a pre-multiply-then-sum operator.
+
+### ncclRedOpCreatePreMulSum
+
+Creates a reduction operator that multiplies each input element by `scalar` locally before summing with peer contributions. The operator is bound to a specific communicator and data type.
+
+```c
+ncclResult_t ncclRedOpCreatePreMulSum(
+    ncclRedOp_t*            op,
+    void*                   scalar,
+    ncclDataType_t          datatype,
+    ncclScalarResidence_t   residence,
+    ncclComm_t              comm
+);
+```
+
+<ParamField path="op" type="ncclRedOp_t*" required>
+  Output handle for the newly created operator. Pass this value to collective calls in place of a built-in `ncclRedOp_t`.
+</ParamField>
+
+<ParamField path="scalar" type="void*" required>
+  Pointer to the scalar multiplier. The type must match `datatype`. When and from where it is read depends on `residence`.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  The data type this operator will be used with. The operator may only be used with collectives that specify the same `datatype`.
+</ParamField>
+
+<ParamField path="residence" type="ncclScalarResidence_t" required>
+  Controls when and where `scalar` is dereferenced. See [`ncclScalarResidence_t`](#ncclscalarresidence_t) below.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator this operator is bound to. The operator may only be used with collectives launched against this communicator.
+</ParamField>
+
+---
+
+### ncclRedOpDestroy
+
+Destroys a custom reduction operator and releases its resources. The operator must have been created by `ncclRedOpCreatePreMulSum` with the matching communicator.
+
+```c
+ncclResult_t ncclRedOpDestroy(
+    ncclRedOp_t  op,
+    ncclComm_t   comm
+);
+```
+
+<ParamField path="op" type="ncclRedOp_t" required>
+  Handle of the operator to destroy. Must have been created against `comm`.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator the operator was created with. Must match the communicator used in `ncclRedOpCreatePreMulSum`.
+</ParamField>
+
+<Note>
+  An operator may be destroyed as soon as the last NCCL collective call that uses it has returned. It does not need to remain alive until the enqueued GPU work completes.
+</Note>
+
+---
+
+### ncclScalarResidence_t
+
+Controls when and from where `scalar` is read by `ncclRedOpCreatePreMulSum`.
+
+```c
+typedef enum {
+    ncclScalarDevice        = 0,
+    ncclScalarHostImmediate = 1
+} ncclScalarResidence_t;
+```
+
+| Value | Meaning |
+|-------|---------|
+| `ncclScalarDevice` | The scalar is in device-visible memory and will be dereferenced while the collective is running on the GPU. |
+| `ncclScalarHostImmediate` | The scalar is in host-visible memory and will be dereferenced before `ncclRedOpCreatePreMulSum` returns, so the pointed-to memory may be freed immediately after the call. |

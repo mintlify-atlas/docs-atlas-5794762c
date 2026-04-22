@@ -1,0 +1,196 @@
+---
+title: "ncclSend and ncclRecv point-to-point API"
+description: "Send and receive data between individual ranks using ncclSend and ncclRecv, with group semantics required for concurrent progress and simulation support."
+---
+
+Point-to-point communication in NCCL allows a rank to transfer data directly to or from a single peer rank, identified by its communicator rank (not its CUDA device index). Unlike collective operations, `ncclSend` and `ncclRecv` are GPU-blocking if used in isolation: both the sender and the receiver must make progress simultaneously. To allow them to do so from a single thread—or to fuse multiple send/receive pairs—they must be enclosed in a `ncclGroupStart` / `ncclGroupEnd` block. Operations queued inside the group are not launched on the CUDA stream until `ncclGroupEnd` is called.
+
+## ncclSend
+
+Send `count` elements from `sendbuff` to the rank identified by `peer`.
+
+```c
+ncclResult_t ncclSend(
+    const void*    sendbuff,
+    size_t         count,
+    ncclDataType_t datatype,
+    int            peer,
+    ncclComm_t     comm,
+    cudaStream_t   stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the source buffer. Must remain valid until the enqueued
+  CUDA stream operation completes.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to send. The receiving rank must call `ncclRecv` with the
+  same `count` and `datatype`.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. See [Reduction operators and custom ops](/api/reduction-ops) for
+  the full list of `ncclDataType_t` values.
+</ParamField>
+
+<ParamField path="peer" type="int" required>
+  Rank of the destination within the communicator. This is the communicator
+  rank, **not** the CUDA device index.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle that both this rank and `peer` belong to.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which the send operation is enqueued.
+</ParamField>
+
+---
+
+## ncclRecv
+
+Receive `count` elements from the rank identified by `peer` into `recvbuff`.
+
+```c
+ncclResult_t ncclRecv(
+    void*          recvbuff,
+    size_t         count,
+    ncclDataType_t datatype,
+    int            peer,
+    ncclComm_t     comm,
+    cudaStream_t   stream
+);
+```
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the destination buffer. Must be large enough to hold
+  `count` elements of `datatype`.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to receive. Must match the `count` passed by the sending
+  rank's `ncclSend` call.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. Must match the `datatype` used by the corresponding `ncclSend`.
+</ParamField>
+
+<ParamField path="peer" type="int" required>
+  Rank of the source within the communicator. This is the communicator rank,
+  **not** the CUDA device index.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle that both this rank and `peer` belong to.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which the receive operation is enqueued.
+</ParamField>
+
+---
+
+## Group semantics
+
+`ncclSend` and `ncclRecv` are GPU-blocking when used alone. Both the sender and
+the receiver must make progress concurrently to complete the transfer. When
+driving multiple ranks from a single thread, or when sending to and receiving
+from multiple peers, wrap all operations inside a group.
+
+### ncclGroupStart
+
+Start a group. All subsequent NCCL calls are queued but not launched until
+`ncclGroupEnd`.
+
+```c
+ncclResult_t ncclGroupStart();
+```
+
+### ncclGroupEnd
+
+Close the group and flush all queued operations onto their respective CUDA
+streams.
+
+```c
+ncclResult_t ncclGroupEnd();
+```
+
+<Note>
+  Operations on a CUDA stream that depend on NCCL group output must be enqueued
+  **after** `ncclGroupEnd` returns. `ncclGroupEnd` guarantees the operations are
+  enqueued on the stream, not that they have completed on the GPU.
+</Note>
+
+#### Typical send/recv pattern
+
+```c
+NCCLCHECK(ncclGroupStart());
+NCCLCHECK(ncclSend(sendBuf, count, ncclFloat32, peer, comm, stream));
+NCCLCHECK(ncclRecv(recvBuf, count, ncclFloat32, peer, comm, stream));
+NCCLCHECK(ncclGroupEnd());
+```
+
+<Warning>
+  If `ncclSend` and `ncclRecv` are not placed inside a group, the GPU may
+  deadlock because neither side can make independent forward progress.
+</Warning>
+
+---
+
+## ncclGroupSimulateEnd
+
+Simulate a `ncclGroupEnd` call and return estimated timing information without
+actually launching the operations.
+
+```c
+ncclResult_t ncclGroupSimulateEnd(ncclSimInfo_t* simInfo);
+```
+
+<ParamField path="simInfo" type="ncclSimInfo_t*" required>
+  Pointer to an `ncclSimInfo_t` struct that must be initialized with
+  `NCCL_SIM_INFO_INITIALIZER` before the call. On return, `estimatedTime` is
+  populated with NCCL's time estimate in milliseconds.
+</ParamField>
+
+### ncclSimInfo_t
+
+```c
+typedef struct ncclSimInfo_v22200 {
+    size_t       size;
+    unsigned int magic;
+    unsigned int version;
+    float        estimatedTime;
+} ncclSimInfo_t;
+```
+
+| Field           | Type          | Description                                        |
+| --------------- | ------------- | -------------------------------------------------- |
+| `size`          | `size_t`      | Struct size; set automatically by the initializer. |
+| `magic`         | `unsigned int`| Internal magic number; set by the initializer.     |
+| `version`       | `unsigned int`| NCCL version code; set by the initializer.         |
+| `estimatedTime` | `float`       | Estimated execution time in milliseconds (output). |
+
+### NCCL_SIM_INFO_INITIALIZER
+
+Always initialize `ncclSimInfo_t` with this macro before passing it to
+`ncclGroupSimulateEnd`. An uninitialized struct will cause an NCCL error.
+
+```c
+ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
+
+NCCLCHECK(ncclGroupStart());
+NCCLCHECK(ncclSend(sendBuf, count, ncclFloat32, peer, comm, stream));
+NCCLCHECK(ncclRecv(recvBuf, count, ncclFloat32, peer, comm, stream));
+NCCLCHECK(ncclGroupSimulateEnd(&simInfo));
+
+printf("Estimated time: %.3f ms\n", simInfo.estimatedTime);
+```
+
+<Note>
+  `ncclGroupSimulateEnd` does not enqueue any work on the CUDA stream. Call
+  `ncclGroupEnd` separately when you are ready to launch the real operations.
+</Note>

@@ -1,0 +1,156 @@
+---
+title: "Group semantics: fusing NCCL operations for correctness"
+description: "ncclGroupStart and ncclGroupEnd batch calls into a fused operation, enabling single-thread multi-GPU programs, send/recv concurrency, and kernel fusion."
+---
+
+Group semantics solve a fundamental problem in single-threaded multi-GPU programming: collective calls may need to synchronize across CPUs before they can proceed, and if a single thread drives multiple communicators sequentially, that thread can only be in one communicator at a time. Without grouping, the second communicator's call cannot start until the first is complete, which can deadlock when both communicators are waiting for each other. Wrapping calls in `ncclGroupStart` / `ncclGroupEnd` enqueues them all before allowing any execution to begin.
+
+## The three group APIs
+
+```c
+/*
+ * Begin a group. All NCCL calls until ncclGroupEnd are collected but
+ * not started on the CUDA stream.
+ */
+ncclResult_t ncclGroupStart();
+
+/*
+ * End a group. Launch the fused operation consisting of all calls since
+ * ncclGroupStart. After this returns, operations are enqueued on their
+ * streams but are not necessarily complete.
+ */
+ncclResult_t ncclGroupEnd();
+
+/*
+ * Simulate a group end: compute NCCL's internal plan without actually
+ * launching the operation. Returns timing estimates in simInfo.
+ */
+ncclResult_t ncclGroupSimulateEnd(ncclSimInfo_t* simInfo);
+```
+
+Groups cannot be nested. Each `ncclGroupStart` must be paired with exactly one `ncclGroupEnd` or `ncclGroupSimulateEnd`.
+
+## What gets fused
+
+<CardGroup cols={2}>
+  <Card title="Send/receive pairs" icon="arrows-left-right">
+    Multiple `ncclSend` / `ncclRecv` calls in the same group are dispatched together so that GPU-side execution can make concurrent progress. Without grouping, each call blocks the GPU waiting for its peer.
+  </Card>
+  <Card title="Multi-GPU collectives" icon="layer-group">
+    When one thread drives all communicators in a clique (e.g., with `ncclCommInitAll`), each per-GPU collective call must be inside a group so that NCCL can coordinate across GPUs without thread-level blocking.
+  </Card>
+  <Card title="Aggregated collectives" icon="merge">
+    Multiple collective calls on the same communicator can be fused into a single kernel launch, reducing per-operation overhead and improving throughput.
+  </Card>
+  <Card title="Communicator initialization" icon="play">
+    `ncclCommInitRank` calls can be grouped to allow concurrent initialization from a single thread instead of spawning one thread per rank.
+  </Card>
+</CardGroup>
+
+<Warning>
+You cannot mix communicator initialization and collective communication inside the same group. Use separate `ncclGroupStart` / `ncclGroupEnd` sections for init and for data movement.
+</Warning>
+
+## Single-thread multi-GPU example
+
+The AllReduce example from `docs/examples/03_collectives/01_allreduce/main.cc` shows the canonical single-thread pattern. One process manages all GPUs; without the group, the first `ncclAllReduce` would block waiting for the other GPUs to participate, but those GPUs are never called because the thread is blocked.
+
+```c
+// Initialize all communicators in one call (single process)
+NCCLCHECK(ncclCommInitAll(comms, num_gpus, NULL));
+
+// Each GPU has its own stream and buffers (allocation omitted for brevity)
+
+// Fuse all per-GPU AllReduce calls into one group
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    NCCLCHECK(ncclAllReduce(sendbuff[i], recvbuff[i], size,
+                            ncclFloat, ncclSum, comms[i], streams[i]));
+}
+NCCLCHECK(ncclGroupEnd());
+
+// ncclGroupEnd returns once operations are enqueued, not when GPUs finish
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(i);
+    cudaStreamSynchronize(streams[i]);  // wait for actual GPU completion
+}
+```
+
+## Send/receive example
+
+The ring pattern from `docs/examples/02_point_to_point/01_ring_pattern/main.cc` uses a group to prevent deadlock. Each GPU sends to the next rank and receives from the previous rank; without grouping these two operations could not make progress simultaneously.
+
+```c
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    int next = (i + 1) % num_gpus;
+    int prev = (i - 1 + num_gpus) % num_gpus;
+
+    NCCLCHECK(ncclSend(d_sendbuff[i], count, ncclFloat,
+                        next, comms[i], streams[i]));
+    NCCLCHECK(ncclRecv(d_recvbuff[i], count, ncclFloat,
+                        prev, comms[i], streams[i]));
+}
+NCCLCHECK(ncclGroupEnd());
+```
+
+## Simulating a group with ncclGroupSimulateEnd
+
+`ncclGroupSimulateEnd` performs all internal planning that `ncclGroupEnd` would perform, but does not enqueue any work onto the CUDA stream. It fills an `ncclSimInfo_t` struct with an estimated execution time, which is useful for profiling or scheduling decisions.
+
+```c
+/* ncclSimInfo_t must be initialized with NCCL_SIM_INFO_INITIALIZER */
+typedef struct ncclSimInfo_v22200 {
+    size_t       size;
+    unsigned int magic;
+    unsigned int version;
+    float        estimatedTime;  // estimated operation time in microseconds
+} ncclSimInfo_t;
+
+#define NCCL_SIM_INFO_INITIALIZER { \
+    sizeof(ncclSimInfo_t), 0x74685283, NCCL_VERSION_CODE, NCCL_UNDEF_FLOAT }
+```
+
+Usage:
+
+```c
+ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
+
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    NCCLCHECK(ncclAllReduce(sendbuff[i], recvbuff[i], size,
+                            ncclFloat, ncclSum, comms[i], streams[i]));
+}
+// Simulate without launching — fills simInfo.estimatedTime
+NCCLCHECK(ncclGroupSimulateEnd(&simInfo));
+
+printf("Estimated time: %.2f µs\n", simInfo.estimatedTime);
+
+// The actual operation still needs to be launched separately
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    NCCLCHECK(ncclAllReduce(sendbuff[i], recvbuff[i], size,
+                            ncclFloat, ncclSum, comms[i], streams[i]));
+}
+NCCLCHECK(ncclGroupEnd());
+```
+
+<Note>
+`ncclGroupSimulateEnd` does not enqueue anything. After calling it, you still need a separate `ncclGroupStart` / `ncclGroupEnd` pair to run the actual operation.
+</Note>
+
+## Completion semantics
+
+`ncclGroupEnd` guarantees that all operations in the group have been **enqueued** on their respective CUDA streams, not that they have **completed** on the GPU. To wait for GPU-side completion, synchronize each stream after `ncclGroupEnd`:
+
+```c
+NCCLCHECK(ncclGroupEnd());
+
+// Wait for all GPU work to finish
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(i);
+    cudaStreamSynchronize(streams[i]);
+}
+```
+
+Operations that depend on NCCL results (memory reads, kernel launches, etc.) must be submitted to the CUDA stream **after** `ncclGroupEnd`, not before.

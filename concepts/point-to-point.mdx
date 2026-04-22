@@ -1,0 +1,145 @@
+---
+title: "Point-to-point messaging with ncclSend and ncclRecv"
+description: "ncclSend and ncclRecv transfer data between two specific ranks. They must be grouped together to make concurrent progress and avoid deadlocks."
+---
+
+Point-to-point operations let any rank send data directly to any other rank, or receive data from any other rank, without involving the entire communicator. Unlike collectives, each call names an explicit peer rank. This makes point-to-point operations suitable for pipeline stages, scatter/gather patterns implemented by hand, or any irregular communication graph.
+
+## API signatures
+
+```c
+/*
+ * Send data from sendbuff to rank peer.
+ * Rank peer must call ncclRecv with the same datatype and count.
+ * Blocking for the GPU — multiple concurrent send/recv pairs must be
+ * fused inside ncclGroupStart/ncclGroupEnd.
+ */
+ncclResult_t ncclSend(const void* sendbuff, size_t count,
+                       ncclDataType_t datatype, int peer,
+                       ncclComm_t comm, cudaStream_t stream);
+
+/*
+ * Receive data from rank peer into recvbuff.
+ * Rank peer must call ncclSend with the same datatype and count.
+ * Blocking for the GPU — multiple concurrent send/recv pairs must be
+ * fused inside ncclGroupStart/ncclGroupEnd.
+ */
+ncclResult_t ncclRecv(void* recvbuff, size_t count,
+                       ncclDataType_t datatype, int peer,
+                       ncclComm_t comm, cudaStream_t stream);
+```
+
+Both `peer` arguments are rank indices within the communicator, not CUDA device IDs.
+
+## Why group semantics are required
+
+A single `ncclSend` or `ncclRecv` call blocks the GPU until the matching call on the peer completes. If you call `ncclSend` on rank 0 followed by `ncclSend` on rank 1 from a single CPU thread managing both communicators, neither call can make progress because each waits for its peer to start. This produces a deadlock.
+
+The solution is to wrap all send and receive calls for a given communication round inside `ncclGroupStart` / `ncclGroupEnd`. Inside a group, NCCL enqueues every operation before allowing any of them to start, breaking the deadlock.
+
+<Warning>
+Any program that calls `ncclSend` or `ncclRecv` outside a group — or that issues sends without their matching receives inside the same group — risks a deadlock or hang.
+</Warning>
+
+## Ring pattern example
+
+The following example is taken directly from `docs/examples/02_point_to_point/01_ring_pattern/main.cc`. Each GPU sends to the next rank in a ring and simultaneously receives from the previous rank. All send/receive pairs are fused in a single group.
+
+```c
+// Initialize communicators for all GPUs in the current process
+int *devices = malloc(num_gpus * sizeof(int));
+for (int i = 0; i < num_gpus; i++) devices[i] = i;
+
+ncclComm_t *comms = malloc(num_gpus * sizeof(ncclComm_t));
+ncclCommInitAll(comms, num_gpus, devices);
+
+// Create streams and allocate send/receive buffers per GPU
+const size_t count = 256 * 1024 * 1024; // 256M floats = 1GB
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(devices[i]);
+    cudaStreamCreate(&streams[i]);
+    cudaMalloc(&d_sendbuff[i], count * sizeof(float));
+    cudaMalloc(&d_recvbuff[i], count * sizeof(float));
+    // Fill sendbuff with a GPU-specific pattern
+    for (size_t j = 0; j < count; j++)
+        h_sendbuff[i][j] = (float)(i * 1000 + j % 1000);
+    cudaMemcpy(d_sendbuff[i], h_sendbuff[i],
+               count * sizeof(float), cudaMemcpyHostToDevice);
+}
+
+// Execute the ring: each GPU sends to next, receives from prev
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    int next = (i + 1) % num_gpus;
+    int prev = (i - 1 + num_gpus) % num_gpus;
+
+    NCCLCHECK(ncclSend(d_sendbuff[i], count, ncclFloat,
+                        next, comms[i], streams[i]));
+    NCCLCHECK(ncclRecv(d_recvbuff[i], count, ncclFloat,
+                        prev, comms[i], streams[i]));
+}
+NCCLCHECK(ncclGroupEnd());
+
+// Synchronize all streams to wait for GPU completion
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(devices[i]);
+    cudaStreamSynchronize(streams[i]);
+}
+```
+
+After the group ends, `d_recvbuff[i]` on each GPU contains the data that was in `d_sendbuff` of the previous rank.
+
+## Common patterns
+
+<Tabs>
+  <Tab title="Ring">
+    Each rank sends to `(rank + 1) % N` and receives from `(rank - 1 + N) % N`. Useful for pipeline parallelism where activations flow in one direction and gradients flow in the other.
+
+    ```c
+    NCCLCHECK(ncclGroupStart());
+    int next = (rank + 1) % nranks;
+    int prev = (rank - 1 + nranks) % nranks;
+    NCCLCHECK(ncclSend(out_buf, count, ncclFloat, next, comm, stream));
+    NCCLCHECK(ncclRecv(in_buf,  count, ncclFloat, prev, comm, stream));
+    NCCLCHECK(ncclGroupEnd());
+    ```
+  </Tab>
+  <Tab title="Pipeline">
+    In a linear pipeline (0 → 1 → 2 → … → N-1), rank `k` receives from `k-1` and sends to `k+1`. Boundary ranks only send or only receive.
+
+    ```c
+    NCCLCHECK(ncclGroupStart());
+    if (rank > 0)
+        NCCLCHECK(ncclRecv(in_buf,  count, ncclFloat, rank-1, comm, stream));
+    if (rank < nranks - 1)
+        NCCLCHECK(ncclSend(out_buf, count, ncclFloat, rank+1, comm, stream));
+    NCCLCHECK(ncclGroupEnd());
+    ```
+  </Tab>
+  <Tab title="All-to-all via send/recv">
+    Each rank exchanges data with every other rank. This is equivalent to `ncclAlltoAll` but expressed as explicit pairs, which allows asymmetric buffer sizes or irregular counts.
+
+    ```c
+    NCCLCHECK(ncclGroupStart());
+    for (int peer = 0; peer < nranks; peer++) {
+        if (peer != rank) {
+            NCCLCHECK(ncclSend(sendbuff + peer * count, count,
+                               ncclFloat, peer, comm, stream));
+            NCCLCHECK(ncclRecv(recvbuff + peer * count, count,
+                               ncclFloat, peer, comm, stream));
+        }
+    }
+    NCCLCHECK(ncclGroupEnd());
+    ```
+  </Tab>
+</Tabs>
+
+## Blocking behavior
+
+`ncclSend` and `ncclRecv` are described as "blocking for the GPU" in the NCCL header. This means the GPU waits at the operation until the peer is ready — the call does not complete until the matching peer call has also been issued and both sides have started. The host CPU call itself returns quickly (operations are enqueued onto the stream), but the GPU-side execution will stall waiting for its partner unless both sides are active concurrently.
+
+This is why `ncclGroupStart` / `ncclGroupEnd` is not just a performance optimization — it is a **correctness requirement** when a single CPU thread issues sends and receives for multiple communicators, because it ensures all operations are enqueued before any GPU-side execution begins.
+
+<Tip>
+In multi-process programs (one process per GPU), each process can call `ncclSend` and `ncclRecv` without grouping — the operations run in parallel across processes naturally. Grouping is still recommended for performance when batching multiple pairs.
+</Tip>

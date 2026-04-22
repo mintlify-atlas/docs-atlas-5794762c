@@ -1,0 +1,108 @@
+---
+title: "ncclGather and ncclScatter API reference"
+description: "API reference for NCCL gather and scatter collectives: buffer layout per rank, root rank semantics, in-place conditions, and per-parameter details."
+---
+
+Gather and scatter are complementary rooted collectives. `ncclGather` collects data from all ranks onto a single root, while `ncclScatter` distributes distinct data from a root to every rank. In both cases the `root` parameter is a communicator rank, not a CUDA device index, and all ranks must agree on its value.
+
+Each call enqueues the operation on the provided CUDA stream and returns immediately. Because inter-CPU synchronization may occur internally, each rank must call the function from a separate thread or process, or the calls must be wrapped in `ncclGroupStart`/`ncclGroupEnd`.
+
+---
+
+## ncclGather
+
+Each rank sends `count` elements from `sendbuff` to the root rank. On the root, data from rank `i` is placed at `recvbuff + i * count` (element-indexed). On non-root ranks `recvbuff` is not used.
+
+```c
+ncclResult_t ncclGather(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    int             root,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to this rank's contribution. Must hold at least `count` elements of `datatype` on every rank.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the output buffer. Used only on the root rank; must hold at least `nranks * count` elements. On non-root ranks this value is not used.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements each rank contributes. Must be the same on all ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type (e.g. `ncclFloat32`, `ncclInt32`). Must match on all ranks.
+</ParamField>
+
+<ParamField path="root" type="int" required>
+  Rank (not CUDA device index) where all data will be gathered. All ranks must specify the same root value.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen on the root rank if `sendbuff == recvbuff + root * count` (element-indexed). The root's `recvbuff` must be at least `nranks * count` elements. On non-root ranks `recvbuff` is not used.
+</Note>
+
+---
+
+## ncclScatter
+
+The root rank sends `count` elements from `sendbuff + i * count` to rank `i`. Each rank receives its slice into `recvbuff`. On non-root ranks `sendbuff` is not used.
+
+```c
+ncclResult_t ncclScatter(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    int             root,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the source buffer. Used only on the root rank; must hold at least `nranks * count` elements, laid out as `nranks` consecutive blocks of `count` elements each—block `i` is sent to rank `i`. On non-root ranks this value is not used.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to this rank's destination buffer. Must hold at least `count` elements of `datatype` on every rank.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements each rank receives. Must be the same on all ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. Must match on all ranks.
+</ParamField>
+
+<ParamField path="root" type="int" required>
+  Rank (not CUDA device index) that holds the source data. All ranks must specify the same root value.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen on the root rank if `recvbuff == sendbuff + root * count` (element-indexed). The root's `sendbuff` must be at least `nranks * count` elements. On non-root ranks `sendbuff` is not used.
+</Note>

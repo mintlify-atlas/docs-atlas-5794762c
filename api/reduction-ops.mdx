@@ -1,0 +1,192 @@
+---
+title: "NCCL reduction operators and ncclDataType_t"
+description: "All ncclRedOp_t built-in operators, twelve ncclDataType_t element types, and custom pre-multiply-then-sum operators created with ncclRedOpCreatePreMulSum."
+---
+
+NCCL collective operations that reduce data—`ncclAllReduce`, `ncclReduce`, `ncclReduceScatter`—accept an `ncclRedOp_t` argument that selects the reduction function applied element-wise across all ranks. Five built-in operators cover the common cases. For workloads that require scaling before summation (e.g. gradient accumulation with a loss scale), NCCL provides `ncclRedOpCreatePreMulSum` to create a per-communicator custom operator that multiplies each element by a scalar and then sums across ranks.
+
+---
+
+## ncclRedOp_t
+
+```c
+typedef enum {
+    ncclSum      = 0,
+    ncclProd     = 1,
+    ncclMax      = 2,
+    ncclMin      = 3,
+    ncclAvg      = 4,
+    ncclNumOps   = 5,
+    ncclMaxRedOp = 0x7fffffff >> (32 - 8*sizeof(ncclRedOp_dummy_t))
+} ncclRedOp_t;
+```
+
+| Value        | Integer | Description                                                        |
+| ------------ | ------- | ------------------------------------------------------------------ |
+| `ncclSum`    | `0`     | Element-wise sum across all ranks.                                 |
+| `ncclProd`   | `1`     | Element-wise product across all ranks.                             |
+| `ncclMax`    | `2`     | Element-wise maximum across all ranks.                             |
+| `ncclMin`    | `3`     | Element-wise minimum across all ranks.                             |
+| `ncclAvg`    | `4`     | Element-wise average across all ranks.                             |
+| `ncclNumOps` | `5`     | Sentinel: count of built-in operators. Also the minimum value for dynamically created operators returned by `ncclRedOpCreatePreMulSum`. |
+| `ncclMaxRedOp` | platform-dependent | Maximum valid `ncclRedOp_t` value; sized to avoid growing the enum's ABI footprint relative to earlier NCCL versions. |
+
+---
+
+## ncclDataType_t
+
+```c
+typedef enum {
+    ncclInt8       = 0,  ncclChar       = 0,
+    ncclUint8      = 1,
+    ncclInt32      = 2,  ncclInt        = 2,
+    ncclUint32     = 3,
+    ncclInt64      = 4,
+    ncclUint64     = 5,
+    ncclFloat16    = 6,  ncclHalf       = 6,
+    ncclFloat32    = 7,  ncclFloat      = 7,
+    ncclFloat64    = 8,  ncclDouble     = 8,
+    ncclBfloat16   = 9,
+    ncclFloat8e4m3 = 10,
+    ncclFloat8e5m2 = 11,
+    ncclNumTypes   = 12
+} ncclDataType_t;
+```
+
+| Value            | Integer | Aliases        | Description                                    |
+| ---------------- | ------- | -------------- | ---------------------------------------------- |
+| `ncclInt8`       | `0`     | `ncclChar`     | Signed 8-bit integer.                          |
+| `ncclUint8`      | `1`     |                | Unsigned 8-bit integer.                        |
+| `ncclInt32`      | `2`     | `ncclInt`      | Signed 32-bit integer.                         |
+| `ncclUint32`     | `3`     |                | Unsigned 32-bit integer.                       |
+| `ncclInt64`      | `4`     |                | Signed 64-bit integer.                         |
+| `ncclUint64`     | `5`     |                | Unsigned 64-bit integer.                       |
+| `ncclFloat16`    | `6`     | `ncclHalf`     | IEEE 754 half-precision float (FP16).          |
+| `ncclFloat32`    | `7`     | `ncclFloat`    | IEEE 754 single-precision float (FP32).        |
+| `ncclFloat64`    | `8`     | `ncclDouble`   | IEEE 754 double-precision float (FP64).        |
+| `ncclBfloat16`   | `9`     |                | Brain float (BF16); requires CUDA 11+.         |
+| `ncclFloat8e4m3` | `10`    |                | FP8 with 4-bit exponent, 3-bit mantissa; requires CUDA 11.8+ and C++. |
+| `ncclFloat8e5m2` | `11`    |                | FP8 with 5-bit exponent, 2-bit mantissa; requires CUDA 11.8+ and C++. |
+| `ncclNumTypes`   | `12`    |                | Sentinel: total number of data types.          |
+
+<Note>
+  `ncclBfloat16` requires CUDA Runtime 11.0 or later (`CUDART_VERSION >= 11000`).
+  `ncclFloat8e4m3` and `ncclFloat8e5m2` require CUDA Runtime 11.8 or later and
+  a C++ compiler (`__cplusplus` defined).
+</Note>
+
+---
+
+## ncclScalarResidence_t
+
+Controls when and from where NCCL dereferences the scalar pointer passed to
+`ncclRedOpCreatePreMulSum`.
+
+```c
+typedef enum {
+    ncclScalarDevice        = 0,
+    ncclScalarHostImmediate = 1
+} ncclScalarResidence_t;
+```
+
+| Value                    | Integer | Description |
+| ------------------------ | ------- | ----------- |
+| `ncclScalarDevice`       | `0`     | The scalar lives in device-visible memory. NCCL dereferences it while the collective is running on the GPU. The pointed-to value must remain valid until the collective completes. |
+| `ncclScalarHostImmediate`| `1`     | The scalar lives in host-visible memory. NCCL dereferences it before `ncclRedOpCreatePreMulSum` returns, so the original pointer does not need to stay valid after the call. |
+
+---
+
+## ncclRedOpCreatePreMulSum
+
+Create a custom reduction operator that multiplies each input element by
+`*scalar` and then sums the scaled values across all ranks. The resulting
+operator is tied to a specific communicator and data type and must be destroyed
+with `ncclRedOpDestroy` when no longer needed.
+
+```c
+ncclResult_t ncclRedOpCreatePreMulSum(
+    ncclRedOp_t*           op,
+    void*                  scalar,
+    ncclDataType_t         datatype,
+    ncclScalarResidence_t  residence,
+    ncclComm_t             comm
+);
+```
+
+<ParamField path="op" type="ncclRedOp_t*" required>
+  Output handle for the newly created operator. Pass this to collective calls
+  in place of a built-in `ncclRedOp_t` value.
+</ParamField>
+
+<ParamField path="scalar" type="void*" required>
+  Pointer to the scalar multiplier. The type must match `datatype`. Lifetime
+  requirements depend on `residence`.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Data type for which this operator is valid. The operator may only be used
+  with collectives that pass the same `datatype`.
+</ParamField>
+
+<ParamField path="residence" type="ncclScalarResidence_t" required>
+  Specifies when NCCL will dereference `scalar`. Use `ncclScalarHostImmediate`
+  if the scalar is a stack or temporary variable; use `ncclScalarDevice` if the
+  scalar is updated on the device between collective launches.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator this operator is bound to. The operator must only be used with
+  collectives launched on `comm`.
+</ParamField>
+
+#### Usage example
+
+```c
+float lossScale = 128.0f;
+ncclRedOp_t scaledSum;
+
+NCCLCHECK(ncclRedOpCreatePreMulSum(
+    &scaledSum,
+    &lossScale,
+    ncclFloat32,
+    ncclScalarHostImmediate,
+    comm
+));
+
+NCCLCHECK(ncclAllReduce(
+    sendbuf, recvbuf, count,
+    ncclFloat32, scaledSum,
+    comm, stream
+));
+
+NCCLCHECK(ncclRedOpDestroy(scaledSum, comm));
+```
+
+<Warning>
+  A custom operator handle is invalidated after `ncclRedOpDestroy` is called.
+  Do not pass a destroyed handle to any subsequent collective.
+</Warning>
+
+---
+
+## ncclRedOpDestroy
+
+Destroy a custom reduction operator created by `ncclRedOpCreatePreMulSum`.
+
+```c
+ncclResult_t ncclRedOpDestroy(ncclRedOp_t op, ncclComm_t comm);
+```
+
+<ParamField path="op" type="ncclRedOp_t" required>
+  The operator handle to destroy. Must have been created by
+  `ncclRedOpCreatePreMulSum` with the matching `comm`.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator that was used when the operator was created.
+</ParamField>
+
+<Note>
+  An operator may be destroyed as soon as the last NCCL collective that uses it
+  returns—you do not need to wait for the CUDA stream to drain.
+</Note>

@@ -1,122 +1,116 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "NCCL",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#040404",
+    "light": "#8ebc46",
+    "dark": "#c2db9b"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/4d53b56a-9c81-4946-a974-7fec3791fb0e.png",
+  "logo": {
+    "light": "https://media.brand.dev/c4e5e1d3-62a0-4c8b-b82f-3f9f163c2cda.svg",
+    "dark": "https://media.brand.dev/c4e5e1d3-62a0-4c8b-b82f-3f9f163c2cda.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/NVIDIA/nccl"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/NVIDIA/nccl"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
-              "quickstart",
-              "development"
+              "introduction",
+              "getting-started/build",
+              "getting-started/install",
+              "getting-started/quickstart"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Core Concepts",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "concepts/communicators",
+              "concepts/collectives",
+              "concepts/point-to-point",
+              "concepts/group-semantics",
+              "concepts/data-types"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Advanced Features",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "advanced/user-buffer-registration",
+              "advanced/symmetric-memory",
+              "advanced/device-api",
+              "advanced/python-bindings"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Plugin Development",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "plugins/overview",
+              "plugins/net-plugin",
+              "plugins/tuner-plugin"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/environment-variables",
+              "operations/debugging",
+              "operations/troubleshooting"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Communicator Management",
             "pages": [
-              "api-reference/introduction"
+              "api/communicator-init",
+              "api/communicator-lifecycle",
+              "api/communicator-info"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Collective Operations",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/collectives-allreduce",
+              "api/collectives-broadcast",
+              "api/collectives-reduce",
+              "api/collectives-gather-scatter"
+            ]
+          },
+          {
+            "group": "Point-to-Point & RMA",
+            "pages": [
+              "api/point-to-point",
+              "api/rma-operations"
+            ]
+          },
+          {
+            "group": "Utilities",
+            "pages": [
+              "api/error-handling",
+              "api/reduction-ops",
+              "api/memory"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

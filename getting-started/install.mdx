@@ -1,0 +1,134 @@
+---
+title: "Install NCCL on Linux: deb, rpm, or tarball package"
+description: "Install NCCL 2.30.3 on Linux using official pre-built packages for Debian/Ubuntu or Red Hat, or build and install a local package from source."
+---
+
+NCCL can be installed from official pre-built binaries on the NVIDIA developer portal, or you can build a native system package from source and install it with your package manager. Pre-built downloads are tested and signed by NVIDIA and are the recommended path for production systems. Building from source gives you control over the exact CUDA version and GPU architecture set compiled in.
+
+<Note>
+  If you only need NCCL for a single project and do not want a system-wide install, you can build the library in place and point your compiler at the `build/` directory. See [Build NCCL from source](/getting-started/build).
+</Note>
+
+## Pre-built packages from NVIDIA
+
+Download signed packages for your Linux distribution from the official NCCL download page:
+
+**[developer.nvidia.com/nccl](https://developer.nvidia.com/nccl)**
+
+The page offers `.deb`, `.rpm`, and tarball packages for each CUDA toolkit version. Select the package that matches your OS distribution and installed CUDA version, then follow the on-screen instructions.
+
+## Build and install a system package from source
+
+If you need a specific architecture set or CUDA version not available as a pre-built download, build a package locally and install it.
+
+<Tabs>
+  <Tab title="Debian / Ubuntu">
+    <Steps>
+      <Step title="Install packaging tools">
+        ```bash
+        sudo apt install build-essential devscripts debhelper fakeroot
+        ```
+      </Step>
+
+      <Step title="Build the .deb package">
+        From the root of the NCCL repository:
+
+        ```bash
+        make pkg.debian.build
+        ```
+
+        The package is written to `build/pkg/deb/`:
+
+        ```bash
+        ls build/pkg/deb/
+        ```
+      </Step>
+
+      <Step title="Install the package">
+        ```bash
+        sudo dpkg -i build/pkg/deb/libnccl*.deb
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+
+  <Tab title="Red Hat / CentOS">
+    <Steps>
+      <Step title="Install packaging tools">
+        ```bash
+        sudo yum install rpm-build rpmdevtools
+        ```
+      </Step>
+
+      <Step title="Build the .rpm package">
+        From the root of the NCCL repository:
+
+        ```bash
+        make pkg.redhat.build
+        ```
+
+        The package is written to `build/pkg/rpm/`:
+
+        ```bash
+        ls build/pkg/rpm/
+        ```
+      </Step>
+
+      <Step title="Install the package">
+        ```bash
+        sudo rpm -i build/pkg/rpm/libnccl*.rpm
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+
+  <Tab title="Tarball (OS-agnostic)">
+    <Steps>
+      <Step title="Build the tarball">
+        From the root of the NCCL repository:
+
+        ```bash
+        make pkg.txz.build
+        ```
+
+        The archive is written to `build/pkg/txz/`:
+
+        ```bash
+        ls build/pkg/txz/
+        ```
+      </Step>
+
+      <Step title="Extract and install">
+        ```bash
+        sudo tar -xJf build/pkg/txz/nccl_*.txz -C /usr/local --strip-components=1
+        ```
+
+        This places headers under `/usr/local/include` and libraries under `/usr/local/lib`.
+      </Step>
+
+      <Step title="Update the dynamic linker cache">
+        ```bash
+        sudo ldconfig
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## Verify the installation
+
+After installing, confirm the library is visible to the linker:
+
+```bash
+ldconfig -p | grep nccl
+```
+
+You should see output similar to:
+
+```
+libnccl.so.2 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libnccl.so.2
+```
+
+## Next steps
+
+With NCCL installed, compile your first program by including `<nccl.h>` and linking with `-lnccl`. Follow the [Quickstart](/getting-started/quickstart) to run an AllReduce across all GPUs on your machine.

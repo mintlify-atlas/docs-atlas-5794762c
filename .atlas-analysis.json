@@ -1,0 +1,146 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "NCCL",
+  "projectDescription": "NVIDIA Collective Communications Library (NCCL) is a high-performance library of optimized multi-GPU and multi-node communication primitives for collective operations and point-to-point messaging over PCIe, NVLink, and InfiniBand.",
+  "theme": "aspen",
+  "primaryColor": "#040404",
+  "lightColor": "#8ebc46",
+  "darkColor": "#c2db9b",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "getting-started/build",
+              "getting-started/install",
+              "getting-started/quickstart"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/communicators",
+              "concepts/collectives",
+              "concepts/point-to-point",
+              "concepts/group-semantics",
+              "concepts/data-types"
+            ]
+          },
+          {
+            "group": "Advanced Features",
+            "pages": [
+              "advanced/user-buffer-registration",
+              "advanced/symmetric-memory",
+              "advanced/device-api",
+              "advanced/python-bindings"
+            ]
+          },
+          {
+            "group": "Plugin Development",
+            "pages": [
+              "plugins/overview",
+              "plugins/net-plugin",
+              "plugins/tuner-plugin"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/environment-variables",
+              "operations/debugging",
+              "operations/troubleshooting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Communicator Management",
+            "pages": [
+              "api/communicator-init",
+              "api/communicator-lifecycle",
+              "api/communicator-info"
+            ]
+          },
+          {
+            "group": "Collective Operations",
+            "pages": [
+              "api/collectives-allreduce",
+              "api/collectives-broadcast",
+              "api/collectives-reduce",
+              "api/collectives-gather-scatter"
+            ]
+          },
+          {
+            "group": "Point-to-Point & RMA",
+            "pages": [
+              "api/point-to-point",
+              "api/rma-operations"
+            ]
+          },
+          {
+            "group": "Utilities",
+            "pages": [
+              "api/error-handling",
+              "api/reduction-ops",
+              "api/memory"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "All-Reduce, All-Gather, Reduce-Scatter, Broadcast, Reduce, Gather, Scatter, All-to-All collective operations",
+    "Point-to-point Send/Receive for flexible communication patterns",
+    "One-sided RMA operations (Put/Signal/Wait) via symmetric memory windows",
+    "Optimized for PCIe, NVLink, NVswitch, InfiniBand, and TCP/IP transports",
+    "Multi-process (MPI) and multi-thread single-process support",
+    "User buffer registration for zero-copy operations",
+    "Device API enabling GPU kernels to perform inter-GPU communication directly",
+    "Extensible plugin system for custom network transports and performance tuners",
+    "Python bindings (nccl4py) with Cython support for low-overhead integration",
+    "Group semantics for fusing multiple collective operations into a single launch"
+  ],
+  "publicApiSurface": [
+    "ncclCommInitRank",
+    "ncclCommInitAll",
+    "ncclCommInitRankConfig",
+    "ncclCommInitRankScalable",
+    "ncclCommSplit",
+    "ncclCommShrink",
+    "ncclCommGrow",
+    "ncclCommDestroy",
+    "ncclCommFinalize",
+    "ncclCommAbort",
+    "ncclCommRevoke",
+    "ncclCommSuspend / ncclCommResume",
+    "ncclAllReduce",
+    "ncclAllGather",
+    "ncclReduceScatter",
+    "ncclBroadcast",
+    "ncclReduce",
+    "ncclAlltoAll",
+    "ncclGather",
+    "ncclScatter",
+    "ncclSend / ncclRecv",
+    "ncclPutSignal / ncclSignal / ncclWaitSignal",
+    "ncclCommWindowRegister / ncclCommWindowDeregister",
+    "ncclGroupStart / ncclGroupEnd",
+    "ncclGroupSimulateEnd",
+    "ncclCommRegister / ncclCommDeregister",
+    "ncclMemAlloc / ncclMemFree",
+    "ncclRedOpCreatePreMulSum / ncclRedOpDestroy",
+    "ncclGetVersion",
+    "ncclGetUniqueId",
+    "ncclGetErrorString / ncclGetLastError",
+    "ncclCommGetAsyncError",
+    "ncclCommMemStats"
+  ]
+}

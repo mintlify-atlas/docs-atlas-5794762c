@@ -1,0 +1,289 @@
+---
+title: "NCCL one-sided RMA: put, signal, and wait"
+description: "Register memory windows with ncclCommWindowRegister, then perform one-sided puts with ncclPutSignal, send signals, and wait using ncclWaitSignal."
+---
+
+NCCL's one-sided Remote Memory Access (RMA) API lets a rank write data directly into a remote peer's registered memory window and coordinate completion through explicit signal/wait operations, all without any participation from the target rank at the time of the transfer. The workflow is: (1) every participating rank registers a buffer as a window, (2) the initiator issues `ncclPutSignal` to write data and send a signal atomically, or calls `ncclSignal` to send a signal without data, and (3) the target rank calls `ncclWaitSignal` to wait for the expected signals before consuming the data.
+
+---
+
+## Window management
+
+### ncclCommWindowRegister
+
+Register a local buffer as a memory window that remote peers can write into.
+
+```c
+ncclResult_t ncclCommWindowRegister(
+    ncclComm_t   comm,
+    void*        buff,
+    size_t       size,
+    ncclWindow_t* win,
+    int          winFlags
+);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator on which the window is registered.
+</ParamField>
+
+<ParamField path="buff" type="void*" required>
+  Pointer to the buffer to register. Must be aligned to
+  `NCCL_WIN_REQUIRED_ALIGNMENT` (4096 bytes) when `NCCL_WIN_COLL_SYMMETRIC` is
+  used.
+</ParamField>
+
+<ParamField path="size" type="size_t" required>
+  Size of the buffer in bytes.
+</ParamField>
+
+<ParamField path="win" type="ncclWindow_t*" required>
+  Output handle for the registered window. Pass this handle to
+  `ncclPutSignal`, `ncclWinGetUserPtr`, and `ncclCommWindowDeregister`.
+</ParamField>
+
+<ParamField path="winFlags" type="int" required>
+  Bitmask of window flags. See [Window flags](#window-flags) below.
+</ParamField>
+
+---
+
+### ncclCommWindowDeregister
+
+Release a previously registered memory window.
+
+```c
+ncclResult_t ncclCommWindowDeregister(
+    ncclComm_t   comm,
+    ncclWindow_t win
+);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator that owns the window.
+</ParamField>
+
+<ParamField path="win" type="ncclWindow_t" required>
+  Window handle returned by `ncclCommWindowRegister`.
+</ParamField>
+
+<Warning>
+  All in-flight operations targeting or sourcing this window must have completed
+  before calling `ncclCommWindowDeregister`. Deregistering an active window
+  produces undefined behavior.
+</Warning>
+
+---
+
+### ncclWinGetUserPtr
+
+Retrieve the user-visible device pointer associated with a window. When
+`NCCL_WIN_COLL_SYMMETRIC` is set, NCCL may allocate a new internal buffer; this
+function returns a pointer into that buffer so you can read data written by
+remote peers.
+
+```c
+ncclResult_t ncclWinGetUserPtr(
+    ncclComm_t   comm,
+    ncclWindow_t win,
+    void**       outUserPtr
+);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator that owns the window.
+</ParamField>
+
+<ParamField path="win" type="ncclWindow_t" required>
+  Window handle whose underlying pointer is requested.
+</ParamField>
+
+<ParamField path="outUserPtr" type="void**" required>
+  On return, points to the device-accessible memory associated with the window.
+</ParamField>
+
+---
+
+## Data transfer
+
+### ncclPutSignal
+
+Write data from a local buffer into a remote peer's registered window and atomically deliver a signal to that peer.
+
+```c
+ncclResult_t ncclPutSignal(
+    const void*    localbuff,
+    size_t         count,
+    ncclDataType_t datatype,
+    int            peer,
+    ncclWindow_t   peerWin,
+    size_t         peerWinOffset,
+    int            sigIdx,
+    int            ctx,
+    unsigned int   flags,
+    ncclComm_t     comm,
+    cudaStream_t   stream
+);
+```
+
+<ParamField path="localbuff" type="const void*" required>
+  Device pointer to the local source buffer.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to transfer.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  NCCL data type of each element.
+</ParamField>
+
+<ParamField path="peer" type="int" required>
+  Communicator rank of the target peer that owns `peerWin`.
+</ParamField>
+
+<ParamField path="peerWin" type="ncclWindow_t" required>
+  Window handle registered by the target peer. The initiating rank obtains this
+  handle through an out-of-band exchange with the target.
+</ParamField>
+
+<ParamField path="peerWinOffset" type="size_t" required>
+  Byte offset from the start of the peer's registered window at which the data
+  will be written.
+</ParamField>
+
+<ParamField path="sigIdx" type="int" required>
+  Signal index that identifies this operation to the peer's corresponding
+  `ncclWaitSignal` call.
+</ParamField>
+
+<ParamField path="ctx" type="int" required>
+  Context identifier that pairs with `sigIdx` to distinguish independent
+  communication streams.
+</ParamField>
+
+<ParamField path="flags" type="unsigned int" required>
+  Reserved for future use; pass `0`.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  NCCL communicator.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which the operation is enqueued.
+</ParamField>
+
+---
+
+### ncclSignal
+
+Send a signal to a remote peer without transferring any data.
+
+```c
+ncclResult_t ncclSignal(
+    int          peer,
+    int          sigIdx,
+    int          ctx,
+    unsigned int flags,
+    ncclComm_t   comm,
+    cudaStream_t stream
+);
+```
+
+<ParamField path="peer" type="int" required>
+  Communicator rank of the target peer.
+</ParamField>
+
+<ParamField path="sigIdx" type="int" required>
+  Signal index that the peer is waiting on.
+</ParamField>
+
+<ParamField path="ctx" type="int" required>
+  Context identifier matching the peer's `ncclWaitSignal` descriptor.
+</ParamField>
+
+<ParamField path="flags" type="unsigned int" required>
+  Reserved for future use; pass `0`.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  NCCL communicator.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which the signal is enqueued.
+</ParamField>
+
+---
+
+## Synchronization
+
+### ncclWaitSignal
+
+Block the CUDA stream until all signals described by `signalDescs` have been
+received.
+
+```c
+ncclResult_t ncclWaitSignal(
+    int                  nDesc,
+    ncclWaitSignalDesc_t* signalDescs,
+    ncclComm_t           comm,
+    cudaStream_t         stream
+);
+```
+
+<ParamField path="nDesc" type="int" required>
+  Number of descriptors in the `signalDescs` array.
+</ParamField>
+
+<ParamField path="signalDescs" type="ncclWaitSignalDesc_t*" required>
+  Array of wait descriptors. Each entry specifies the peer, signal index,
+  context, and expected signal count to wait for.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  NCCL communicator.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream that will be blocked until the wait condition is satisfied.
+</ParamField>
+
+### ncclWaitSignalDesc_t
+
+```c
+typedef struct {
+    int opCnt;   // Number of signal operations to wait for
+    int peer;    // Target peer to wait for signals from
+    int sigIdx;  // Signal index identifier
+    int ctx;     // Context identifier
+} ncclWaitSignalDesc_t;
+```
+
+| Field    | Type  | Description                                                         |
+| -------- | ----- | ------------------------------------------------------------------- |
+| `opCnt`  | `int` | How many signal deliveries to wait for from this peer on this index. |
+| `peer`   | `int` | Communicator rank of the signaling peer.                            |
+| `sigIdx` | `int` | Signal index matching the sender's `sigIdx`.                        |
+| `ctx`    | `int` | Context identifier matching the sender's `ctx`.                     |
+
+---
+
+## Window flags
+
+| Constant                    | Value  | Description                                                                                         |
+| --------------------------- | ------ | --------------------------------------------------------------------------------------------------- |
+| `NCCL_WIN_DEFAULT`          | `0x00` | Default window with no special properties.                                                          |
+| `NCCL_WIN_COLL_SYMMETRIC`   | `0x01` | All ranks register a window of the same size. NCCL may allocate a symmetric buffer internally; use `ncclWinGetUserPtr` to obtain the real pointer. Buffer must be aligned to `NCCL_WIN_REQUIRED_ALIGNMENT`. |
+| `NCCL_WIN_STRICT_ORDERING`  | `0x02` | Enforce strict ordering of put and signal operations as seen by the target.                         |
+
+```c
+#define NCCL_WIN_REQUIRED_ALIGNMENT 4096
+```
+
+<Note>
+  When `NCCL_WIN_COLL_SYMMETRIC` is set, the `buff` passed to
+  `ncclCommWindowRegister` must be aligned to at least 4096 bytes. On return,
+  call `ncclWinGetUserPtr` to get the pointer that remote peers will write into.
+</Note>

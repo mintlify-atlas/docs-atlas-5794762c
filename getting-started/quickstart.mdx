@@ -1,0 +1,253 @@
+---
+title: "Quickstart: run your first NCCL AllReduce across GPUs"
+description: "Run a working multi-GPU AllReduce with NCCL in minutes: initialize communicators, allocate GPU buffers, call ncclAllReduce, and clean up."
+---
+
+AllReduce is the cornerstone collective in distributed deep learning — it sums (or applies another reduction) across all GPUs and delivers the identical result to every participant. This guide walks through a complete, compilable example that detects all GPUs on your machine, initializes NCCL communicators, performs a sum reduction, and verifies the output. The source lives in `docs/examples/03_collectives/01_allreduce/main.cc` in the NCCL repository.
+
+## Prerequisites
+
+- NCCL installed — see [Install NCCL on Linux](/getting-started/install) or [Build from source](/getting-started/build)
+- CUDA Toolkit with `nvcc` available
+- At least one CUDA-capable GPU (two or more recommended to observe inter-GPU communication)
+
+## Single-process multi-GPU AllReduce
+
+The simplest way to use NCCL is to manage all GPUs from a single process using `ncclCommInitAll`. No MPI or threads are needed.
+
+<Steps>
+  <Step title="Include headers and define error-check macros">
+    ```c
+    #include "cuda_runtime.h"
+    #include "nccl.h"
+    #include <stdio.h>
+    #include <stdlib.h>
+
+    #define NCCLCHECK(cmd) do {                                          \
+      ncclResult_t res = cmd;                                            \
+      if (res != ncclSuccess) {                                          \
+        fprintf(stderr, "NCCL error %s:%d '%s'\n",                      \
+                __FILE__, __LINE__, ncclGetErrorString(res));            \
+        exit(EXIT_FAILURE);                                              \
+      }                                                                  \
+    } while(0)
+
+    #define CUDACHECK(cmd) do {                                          \
+      cudaError_t err = cmd;                                             \
+      if (err != cudaSuccess) {                                          \
+        fprintf(stderr, "CUDA error %s:%d '%s'\n",                      \
+                __FILE__, __LINE__, cudaGetErrorString(err));            \
+        exit(EXIT_FAILURE);                                              \
+      }                                                                  \
+    } while(0)
+    ```
+
+    `NCCLCHECK` and `CUDACHECK` print the file, line number, and error string before exiting, making failures easy to diagnose.
+  </Step>
+
+  <Step title="Detect GPUs and allocate per-device resources">
+    ```c
+    int num_gpus = 0;
+    ncclComm_t  *comms;
+    cudaStream_t *streams;
+    float **sendbuff, **recvbuff;
+
+    CUDACHECK(cudaGetDeviceCount(&num_gpus));
+
+    comms    = (ncclComm_t  *)malloc(num_gpus * sizeof(ncclComm_t));
+    streams  = (cudaStream_t *)malloc(num_gpus * sizeof(cudaStream_t));
+    sendbuff = (float **)malloc(num_gpus * sizeof(float *));
+    recvbuff = (float **)malloc(num_gpus * sizeof(float *));
+    ```
+
+    One communicator and one CUDA stream per GPU keeps the code straightforward and gives each GPU independent scheduling.
+  </Step>
+
+  <Step title="Initialize NCCL communicators">
+    ```c
+    /* Create one communicator per GPU in a single call.
+       Passing NULL for the device list uses GPUs 0..num_gpus-1. */
+    NCCLCHECK(ncclCommInitAll(comms, num_gpus, NULL));
+    ```
+
+    `ncclCommInitAll` handles all inter-GPU handshaking internally. Each element of `comms` is assigned a unique rank (0 through `num_gpus - 1`).
+
+    <Tip>
+      For multi-node or multi-process setups, use `ncclGetUniqueId` + `ncclCommInitRank` instead. See the [multi-process variant](#multi-process-variant-with-mpi) below.
+    </Tip>
+  </Step>
+
+  <Step title="Create streams and allocate GPU buffers">
+    ```c
+    const size_t size = 32 * 1024 * 1024; /* 32 M floats */
+
+    for (int i = 0; i < num_gpus; i++) {
+      CUDACHECK(cudaSetDevice(i));
+      CUDACHECK(cudaStreamCreate(&streams[i]));
+
+      CUDACHECK(cudaMalloc((void **)&sendbuff[i], size * sizeof(float)));
+      CUDACHECK(cudaMalloc((void **)&recvbuff[i], size * sizeof(float)));
+
+      /* Zero the buffer, then write GPU rank as the first element */
+      CUDACHECK(cudaMemset(sendbuff[i], 0, size * sizeof(float)));
+      float rank_value = (float)i;
+      CUDACHECK(cudaMemcpy(sendbuff[i], &rank_value,
+                           sizeof(float), cudaMemcpyHostToDevice));
+    }
+    ```
+
+    GPU *i* contributes the value *i* as the first element of its send buffer. After the reduction every GPU should hold the sum 0 + 1 + … + (N-1).
+  </Step>
+
+  <Step title="Call ncclAllReduce inside a group">
+    ```c
+    NCCLCHECK(ncclGroupStart());
+    for (int i = 0; i < num_gpus; i++) {
+      NCCLCHECK(ncclAllReduce(
+        sendbuff[i], recvbuff[i],
+        size,
+        ncclFloat, ncclSum,
+        comms[i], streams[i]
+      ));
+    }
+    NCCLCHECK(ncclGroupEnd());
+
+    /* Wait for all GPUs to finish */
+    for (int i = 0; i < num_gpus; i++) {
+      CUDACHECK(cudaSetDevice(i));
+      CUDACHECK(cudaStreamSynchronize(streams[i]));
+    }
+    ```
+
+    <Warning>
+      When calling multiple NCCL collectives from a single thread — one per GPU — always wrap them in `ncclGroupStart` / `ncclGroupEnd`. Without the group fence the calls block waiting for each other and deadlock.
+    </Warning>
+
+    `ncclAllReduce` enqueues the operation on the supplied stream and returns immediately. `cudaStreamSynchronize` blocks until the GPU has finished.
+  </Step>
+
+  <Step title="Verify results">
+    ```c
+    float expected = (float)(num_gpus * (num_gpus - 1) / 2);
+
+    for (int i = 0; i < num_gpus; i++) {
+      float result;
+      CUDACHECK(cudaSetDevice(i));
+      CUDACHECK(cudaMemcpy(&result, recvbuff[i],
+                           sizeof(float), cudaMemcpyDeviceToHost));
+
+      if (result != expected) {
+        fprintf(stderr, "Device %d: got %.0f, expected %.0f\n",
+                i, result, expected);
+      } else {
+        printf("Device %d: sum = %.0f (correct)\n", i, result);
+      }
+    }
+    ```
+
+    With 4 GPUs the expected sum is 0 + 1 + 2 + 3 = 6, and all four `recvbuff` arrays should contain 6 in their first element.
+  </Step>
+
+  <Step title="Clean up resources">
+    ```c
+    /* Finalize and destroy NCCL communicators before CUDA resources */
+    for (int i = 0; i < num_gpus; i++) {
+      NCCLCHECK(ncclCommFinalize(comms[i]));
+      NCCLCHECK(ncclCommDestroy(comms[i]));
+    }
+
+    /* Free GPU memory and streams */
+    for (int i = 0; i < num_gpus; i++) {
+      CUDACHECK(cudaSetDevice(i));
+      CUDACHECK(cudaFree(sendbuff[i]));
+      CUDACHECK(cudaFree(recvbuff[i]));
+      CUDACHECK(cudaStreamDestroy(streams[i]));
+    }
+
+    free(comms); free(streams);
+    free(sendbuff); free(recvbuff);
+    ```
+
+    Always call `ncclCommFinalize` before `ncclCommDestroy`. `ncclCommFinalize` flushes in-flight operations and transitions the communicator to a quiescent state; `ncclCommDestroy` then frees the local handle.
+  </Step>
+</Steps>
+
+## Build and run
+
+```bash
+# From the repository root — builds NCCL first, then the examples
+make -j src.build
+make examples
+
+# Or build the allreduce example directly (requires NCCL already built)
+cd docs/examples/03_collectives/01_allreduce
+make NCCL_HOME=../../../../build
+
+./allreduce
+```
+
+Expected output with 4 GPUs:
+
+```
+Using 4 devices for collective communication
+NCCL communicators initialized for all devices
+  Device 0 initialized with data value 0
+  Device 1 initialized with data value 1
+  Device 2 initialized with data value 2
+  Device 3 initialized with data value 3
+Starting collective sum operation across all devices
+Collective operation completed
+Verifying results (expected sum: 6)
+  Device 0 correctly received sum: 6
+  Device 1 correctly received sum: 6
+  Device 2 correctly received sum: 6
+  Device 3 correctly received sum: 6
+Example completed successfully!
+```
+
+## Multi-process variant with MPI
+
+When each GPU is owned by a separate OS process (the typical configuration for multi-node training), use `ncclGetUniqueId` + `ncclCommInitRank` instead of `ncclCommInitAll`. Rank 0 generates the unique ID and broadcasts it to all processes via MPI before every rank calls `ncclCommInitRank`.
+
+```c
+ncclUniqueId nccl_id;
+ncclComm_t   comm;
+
+/* Rank 0 generates the ID; all others receive it */
+if (mpi_rank == 0) {
+  NCCLCHECK(ncclGetUniqueId(&nccl_id));
+}
+MPI_Bcast(&nccl_id, NCCL_UNIQUE_ID_BYTES, MPI_CHAR, 0, MPI_COMM_WORLD);
+
+/* Every rank creates its communicator */
+CUDACHECK(cudaSetDevice(local_rank));
+NCCLCHECK(ncclCommInitRank(&comm, mpi_size, nccl_id, mpi_rank));
+```
+
+The full working example is in `docs/examples/01_communicators/03_one_device_per_process_mpi/main.cc`.
+
+<Note>
+  `ncclGetUniqueId` must be called exactly once, on a single rank, before `ncclCommInitRank` is called on any rank. The resulting ID must reach every rank before any rank calls `ncclCommInitRank`.
+</Note>
+
+## ncclAllReduce signature
+
+```c
+ncclResult_t ncclAllReduce(
+    const void*    sendbuff,   /* input buffer on this GPU          */
+    void*          recvbuff,   /* output buffer on this GPU         */
+    size_t         count,      /* number of elements                */
+    ncclDataType_t datatype,   /* e.g. ncclFloat, ncclFloat16       */
+    ncclRedOp_t    op,         /* e.g. ncclSum, ncclMax, ncclMin    */
+    ncclComm_t     comm,       /* communicator for this GPU         */
+    cudaStream_t   stream      /* CUDA stream to enqueue on         */
+);
+```
+
+Supported data types include `ncclFloat32`, `ncclFloat16`, `ncclBfloat16`, `ncclInt32`, `ncclInt64`, `ncclFloat8e4m3`, and more — see `src/nccl.h.in` for the full `ncclDataType_t` enum. Supported reduction operators are `ncclSum`, `ncclProd`, `ncclMax`, `ncclMin`, and `ncclAvg`.
+
+## Next steps
+
+- Explore other collectives: `ncclBroadcast`, `ncclReduce`, `ncclAllGather`, `ncclReduceScatter`, `ncclAlltoAll`
+- Run the official performance benchmarks from [github.com/NVIDIA/nccl-tests](https://github.com/nvidia/nccl-tests)
+- Read the [NCCL developer guide](https://docs.nvidia.com/deeplearning/sdk/nccl-developer-guide/index.html) for tuning environment variables and topology configuration

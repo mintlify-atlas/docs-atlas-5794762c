@@ -1,0 +1,36 @@
+---
+title: "What is NCCL? NVIDIA collective communication library"
+description: "NCCL is NVIDIA's optimized collective communication library for multi-GPU deep learning and HPC, supporting NVLink, PCIe, and InfiniBand."
+---
+
+NCCL (pronounced "Nickel") is a stand-alone library of standard collective communication routines optimized for NVIDIA GPUs. It implements all-reduce, all-gather, reduce, broadcast, reduce-scatter, and arbitrary send/receive patterns, tuned to achieve peak bandwidth across NVLink, PCIe, NVswitch, InfiniBand Verbs, and TCP/IP sockets. NCCL supports any number of GPUs in a single node or spread across multiple nodes, and works in both single-process and multi-process (MPI) applications, making it the foundation for distributed deep learning and HPC workloads.
+
+## Key capabilities
+
+- **Collective operations** — all-reduce, all-gather, reduce, broadcast, reduce-scatter, gather, scatter, all-to-all, and point-to-point send/receive
+- **Interconnect support** — NVLink, NVswitch, PCIe, InfiniBand Verbs, TCP/IP sockets
+- **Deployment flexibility** — single process, multi-threaded, and MPI-based multi-process configurations
+- **CUDA integration** — operations are enqueued on user-supplied CUDA streams and interoperate naturally with other GPU kernels
+
+## Where NCCL is used
+
+**Distributed deep learning** is the primary use case. Data-parallel training frameworks average gradients across GPUs using all-reduce after each backward pass. NCCL is used directly by PyTorch (`torch.distributed`), TensorFlow, and JAX for this purpose.
+
+**High-performance computing** workloads that need fast global reductions or broadcast patterns across a GPU cluster also benefit from NCCL's topology-aware routing and hardware-accelerated paths.
+
+## Get started
+
+<CardGroup cols={2}>
+  <Card title="Build from source" icon="hammer" href="/getting-started/build">
+    Compile NCCL with your target CUDA toolkit and GPU architecture.
+  </Card>
+  <Card title="Install on Linux" icon="download" href="/getting-started/install">
+    Install pre-built packages for Debian/Ubuntu, Red Hat, or as a tarball.
+  </Card>
+  <Card title="Quickstart" icon="bolt" href="/getting-started/quickstart">
+    Run your first AllReduce across multiple GPUs in minutes.
+  </Card>
+  <Card title="API reference" icon="code" href="/api/communicator-init">
+    Full reference for all NCCL collective and communicator APIs.
+  </Card>
+</CardGroup>

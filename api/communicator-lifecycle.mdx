@@ -1,0 +1,309 @@
+---
+title: "Communicator teardown, split, shrink, and grow"
+description: "Manage NCCL communicator lifetime: finalize, destroy, abort, revoke, split into sub-groups, shrink by removing ranks, grow by adding ranks, and suspend."
+---
+
+After a communicator is created, its lifetime is managed through an explicit set of operations. Normal teardown follows a finalize-then-destroy sequence to allow in-flight operations to drain before local resources are freed. Communicators can also be restructured at runtime: split into sub-groups, shrunk by removing ranks, or grown by adding new ranks. Suspend and resume allow temporary resource reclamation without destroying the communicator.
+
+---
+
+## `ncclCommFinalize`
+
+Flushes all issued collective operations on the communicator and begins an asynchronous quiesce. The communicator transitions to `ncclInProgress` immediately; when all outstanding operations have completed and shared resources are released, the state becomes `ncclSuccess`. At that point `ncclCommDestroy` can free remaining local resources without blocking.
+
+```c
+ncclResult_t ncclCommFinalize(ncclComm_t comm);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator to finalize. Must be a valid, non-NULL communicator that has not already been finalized or aborted.
+</ParamField>
+
+<Warning>
+  Calling `ncclCommFinalize` after `ncclCommRevoke` is invalid and returns an error.
+</Warning>
+
+---
+
+## `ncclCommDestroy`
+
+Frees the local resources associated with a communicator handle. This is a lightweight call intended to follow `ncclCommFinalize` after the communicator has reached `ncclSuccess` state. It does not wait for remote ranks.
+
+```c
+ncclResult_t ncclCommDestroy(ncclComm_t comm);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator handle to destroy.
+</ParamField>
+
+<Note>
+  For an orderly shutdown, call `ncclCommFinalize` first and poll with `ncclCommGetAsyncError` until the state is `ncclSuccess`, then call `ncclCommDestroy`.
+</Note>
+
+---
+
+## `ncclCommAbort`
+
+Immediately frees all resources associated with the communicator and cancels any operations still running on the device. Use when a clean drain is not feasible — for example after a detected error that makes further communication impossible.
+
+```c
+ncclResult_t ncclCommAbort(ncclComm_t comm);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator to abort. After this call the handle is invalid.
+</ParamField>
+
+<Warning>
+  `ncclCommAbort` is destructive. In-flight operations are terminated without completing. Use `ncclCommFinalize` + `ncclCommDestroy` for an orderly shutdown.
+</Warning>
+
+---
+
+## `ncclCommRevoke`
+
+Stops all in-flight operations and marks the communicator state as `ncclInProgress`. Once the communicator is fully quiescent (state returns to `ncclSuccess`), management operations such as `ncclCommDestroy`, `ncclCommSplit`, and `ncclCommShrink` can proceed safely. Resource sharing via `splitShare` or `shrinkShare` is disabled while the communicator is in the revoked state.
+
+```c
+ncclResult_t ncclCommRevoke(ncclComm_t comm, int revokeFlags);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator to revoke.
+</ParamField>
+
+<ParamField path="revokeFlags" type="int" required>
+  Must be `NCCL_REVOKE_DEFAULT` (`0`). This field is reserved for future use.
+</ParamField>
+
+**Flags:**
+
+| Constant | Value | Description |
+|---|---|---|
+| `NCCL_REVOKE_DEFAULT` | `0x00` | Reserved for future use; must always be `0`. |
+
+<Note>
+  After revoke, call `ncclCommGetAsyncError` in a poll loop until the result is `ncclSuccess` before proceeding with any management operation.
+</Note>
+
+---
+
+## `ncclCommSplit`
+
+Partitions an existing communicator into one or more sub-communicators. All ranks with the same `color` value are placed in the same new communicator. Within each new communicator, `key` determines rank ordering (lower key → lower rank). A rank that passes `NCCL_SPLIT_NOCOLOR` as `color` does not join any new communicator and receives `NULL` in `*newcomm`.
+
+```c
+ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t *newcomm, ncclConfig_t* config);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The source communicator. Every rank in `comm` must call `ncclCommSplit` collectively.
+</ParamField>
+
+<ParamField path="color" type="int" required>
+  Partition identifier. Ranks sharing the same `color` form a new communicator. Pass `NCCL_SPLIT_NOCOLOR` (`-1`) to opt out of all new communicators.
+</ParamField>
+
+<ParamField path="key" type="int" required>
+  Ordering key within the new communicator. Ranks are assigned ascending new-rank values in order of increasing `key`.
+</ParamField>
+
+<ParamField path="newcomm" type="ncclComm_t*" required>
+  Output pointer that receives the new communicator handle, or `NULL` if `NCCL_SPLIT_NOCOLOR` was used.
+</ParamField>
+
+<ParamField path="config" type="ncclConfig_t*">
+  Optional configuration for the new communicator. Pass `NULL` to inherit the parent communicator's configuration.
+</ParamField>
+
+**Constants:**
+
+| Constant | Value | Description |
+|---|---|---|
+| `NCCL_SPLIT_NOCOLOR` | `-1` | Indicates this rank will not be part of any new communicator. |
+
+---
+
+## `ncclCommShrink`
+
+Creates a new communicator by removing specific ranks from an existing one. The excluded ranks are listed in `excludeRanksList`. Remaining ranks have their rank indices renumbered contiguously to fill any gaps. The behavior toward the parent communicator depends on `shrinkFlags`.
+
+```c
+ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeRanksCount, ncclComm_t* newcomm, ncclConfig_t* config, int shrinkFlags);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The source communicator. All non-excluded ranks must call this function collectively.
+</ParamField>
+
+<ParamField path="excludeRanksList" type="int*" required>
+  Array of rank indices to remove from the new communicator.
+</ParamField>
+
+<ParamField path="excludeRanksCount" type="int" required>
+  Number of entries in `excludeRanksList`.
+</ParamField>
+
+<ParamField path="newcomm" type="ncclComm_t*" required>
+  Output pointer that receives the new (smaller) communicator handle. Excluded ranks receive `NULL`.
+</ParamField>
+
+<ParamField path="config" type="ncclConfig_t*">
+  Optional configuration for the new communicator. Pass `NULL` to inherit the parent's configuration.
+</ParamField>
+
+<ParamField path="shrinkFlags" type="int" required>
+  Controls how the parent communicator is handled. See flags below.
+</ParamField>
+
+**Flags:**
+
+| Constant | Value | Description |
+|---|---|---|
+| `NCCL_SHRINK_DEFAULT` | `0x00` | Shrink the parent communicator normally, assuming it is already quiescent. |
+| `NCCL_SHRINK_ABORT` | `0x01` | Terminate any ongoing parent operations first, then perform the shrink. |
+
+---
+
+## `ncclCommGetUniqueId`
+
+Generates a per-communicator unique ID to be used as the bootstrap token for a subsequent `ncclCommGrow` call. Only one unconsumed ID may exist at a time; the ID is consumed when the grow operation completes and cannot be reused.
+
+```c
+ncclResult_t ncclCommGetUniqueId(ncclComm_t comm, ncclUniqueId* uniqueId);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The existing communicator for which a grow unique ID is generated.
+</ParamField>
+
+<ParamField path="uniqueId" type="ncclUniqueId*" required>
+  Output pointer that receives the generated unique ID.
+</ParamField>
+
+<Warning>
+  Constraints: you cannot generate a new ID while a previous one is unconsumed; each ID can only be used for one grow operation; and you must wait for a grow to complete before calling `ncclCommGetUniqueId` again on the same communicator.
+</Warning>
+
+---
+
+## `ncclCommGrow`
+
+Adds new ranks to an existing communicator. The calling convention differs by role:
+
+| Role | `comm` | `uniqueId` | `rank` |
+|---|---|---|---|
+| Existing non-root rank | existing handle | `NULL` | `-1` |
+| Existing root rank | existing handle | `&id` (from `ncclCommGetUniqueId`) | `-1` |
+| New rank being added | `NULL` | `&id` (shared out-of-band) | assigned rank index |
+
+```c
+ncclResult_t ncclCommGrow(ncclComm_t comm, int nRanks, const ncclUniqueId* uniqueId, int rank, ncclComm_t* newcomm, ncclConfig_t* config);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Existing communicator handle, or `NULL` for brand-new ranks joining the clique.
+</ParamField>
+
+<ParamField path="nRanks" type="int" required>
+  Total number of ranks in the grown communicator (existing + new).
+</ParamField>
+
+<ParamField path="uniqueId" type="const ncclUniqueId*" required>
+  Pointer to the unique ID generated by `ncclCommGetUniqueId` on the root rank, or `NULL` for non-root existing ranks.
+</ParamField>
+
+<ParamField path="rank" type="int" required>
+  The rank index assigned to this process in the grown communicator, or `-1` for existing ranks.
+</ParamField>
+
+<ParamField path="newcomm" type="ncclComm_t*" required>
+  Output pointer that receives the handle for the grown communicator.
+</ParamField>
+
+<ParamField path="config" type="ncclConfig_t*">
+  Optional configuration. Pass `NULL` to inherit the source communicator's configuration.
+</ParamField>
+
+<Note>
+  The unique ID is consumed upon a successful grow and cannot be reused. Call `ncclCommGetUniqueId` again before the next grow.
+</Note>
+
+---
+
+## `ncclCommSuspend`
+
+Suspends the communicator to free resources temporarily. While suspended, the communicator cannot be used for any collective or point-to-point operations. Call `ncclCommResume` to restore it.
+
+```c
+ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator to suspend.
+</ParamField>
+
+<ParamField path="flags" type="int" required>
+  Controls which resources are released. See flags below.
+</ParamField>
+
+**Flags:**
+
+| Constant | Value | Description |
+|---|---|---|
+| `NCCL_SUSPEND_MEM` | `0x01` | Release dynamic GPU memory allocations held by the communicator. |
+
+---
+
+## `ncclCommResume`
+
+Resumes a previously suspended communicator, re-allocating any resources that were released during suspend.
+
+```c
+ncclResult_t ncclCommResume(ncclComm_t comm);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator to resume. Must have been previously suspended via `ncclCommSuspend`.
+</ParamField>
+
+---
+
+## `ncclCommMemStats`
+
+Queries a memory statistic from the communicator. Useful for monitoring GPU memory usage attributed to NCCL.
+
+```c
+ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t* value);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  The communicator to query.
+</ParamField>
+
+<ParamField path="stat" type="ncclCommMemStat_t" required>
+  The statistic to retrieve. See `ncclCommMemStat_t` values below.
+</ParamField>
+
+<ParamField path="value" type="uint64_t*" required>
+  Output pointer that receives the statistic value.
+</ParamField>
+
+**`ncclCommMemStat_t` enum:**
+
+```c
+typedef enum {
+  ncclStatGpuMemSuspend   = 0,  /* GPU memory that can be suspended (bytes) */
+  ncclStatGpuMemSuspended = 1,  /* Suspension state: 0 = active, 1 = suspended */
+  ncclStatGpuMemPersist   = 2,  /* GPU memory that cannot be suspended (bytes) */
+  ncclStatGpuMemTotal     = 3   /* Total GPU memory tracked by NCCL (bytes) */
+} ncclCommMemStat_t;
+```
+
+| Value | Enumerator | Description |
+|---|---|---|
+| `0` | `ncclStatGpuMemSuspend` | Bytes of GPU memory that are eligible for release by `ncclCommSuspend`. |
+| `1` | `ncclStatGpuMemSuspended` | Suspension state: `0` means active (memory held), `1` means suspended (memory released). |
+| `2` | `ncclStatGpuMemPersist` | Bytes of GPU memory that cannot be released by suspend. |
+| `3` | `ncclStatGpuMemTotal` | Total bytes of GPU memory currently tracked by NCCL for this communicator. |

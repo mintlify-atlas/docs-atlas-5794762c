@@ -1,0 +1,312 @@
+---
+title: "Troubleshooting NCCL initialization and runtime errors"
+description: "Step-by-step diagnosis for the most common NCCL problems: init hangs, CUDA OOM, slow performance, ncclInvalidUsage, ncclRemoteError, and multi-node failures."
+---
+
+Most NCCL problems fall into a small number of categories: initialization hangs, transport misconfigurations, API misuse, and network connectivity failures. The first diagnostic step for almost any issue is running with `NCCL_DEBUG=INFO` and reading the output carefully. This page walks through each major problem class with specific things to look for and steps to resolve them.
+
+<Note>
+Before troubleshooting, confirm you are running the same NCCL version on all nodes. Check with `NCCL_DEBUG=VERSION ./my_app` and compare the version string across ranks.
+</Note>
+
+## Reading NCCL_DEBUG=INFO output
+
+Setting `NCCL_DEBUG=INFO` is the most important first step. The output tells you:
+
+- Which bootstrap network interface was chosen (`Bootstrap : Using ...`)
+- Which IB HCAs or sockets are used (`NET/IB : Using ...` or `NET/Socket : ...`)
+- Whether GPU Direct RDMA is enabled (`GPU Direct RDMA Enabled/Disabled for HCA ...`)
+- The channel and ring topology (`Channel 00/NN : rank0 rank1 ...`)
+- The algorithm and protocol chosen per message size (`Algorithm: Ring, Protocol: Simple`)
+- The value of every environment variable NCCL reads (`NCCL INFO ... set by environment to ...`)
+
+```bash
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_FILE=/tmp/nccl-%h-%p.log
+mpirun -np 8 ./my_app
+```
+
+Collect one log file per rank (`%p` in the path) and compare the `NCCL INFO` lines across ranks.
+
+---
+
+## Common issues and solutions
+
+<AccordionGroup>
+  <Accordion title="Communicator initialization hangs">
+    **Symptom:** The application blocks indefinitely in `ncclCommInitRank` or `ncclCommInitAll` and never returns.
+
+    **Causes and fixes:**
+
+    **Rank count mismatch** — the most common cause. Every rank must call `ncclCommInitRank` with the same `nranks` value. A missing or extra rank leaves the others waiting for the barrier to complete. Check your rank launch logic and verify that exactly `nranks` processes invoke the function.
+
+    **Bootstrap port blocked by firewall** — NCCL uses a TCP socket for the initial rendezvous. If the port is blocked, rank 0 (the bootstrap root) will wait indefinitely for connections. Check firewall rules on all nodes:
+
+    ```bash
+    # On each node, test that the bootstrap port is reachable from other nodes
+    # Default bootstrap uses an ephemeral port; set NCCL_COMM_ID to fix it
+    export NCCL_COMM_ID=<root-host>:12345
+    ```
+
+    Ensure the specified port is open between all nodes.
+
+    **Wrong `NCCL_COMM_ID` host** — if `NCCL_COMM_ID` is set, it must point to the host running rank 0. Verify with `NCCL_DEBUG=INFO` and look for `Bootstrap : Using` to confirm which interface each rank is listening on.
+
+    **NCCL_SOCKET_IFNAME mismatch** — if different nodes select different interfaces, bootstrap packets may be sent to unreachable addresses. Set `NCCL_SOCKET_IFNAME` explicitly to the same interface prefix on all nodes:
+
+    ```bash
+    export NCCL_SOCKET_IFNAME=ens
+    ```
+  </Accordion>
+
+  <Accordion title="CUDA out-of-memory errors during initialization">
+    **Symptom:** `ncclCommInitRank` returns `ncclUnhandledCudaError` or a CUDA OOM error appears in the log.
+
+    **Causes and fixes:**
+
+    NCCL allocates device-side buffers for each channel during init. The allocation size scales with the number of channels, buffer sizes, and registered memory regions.
+
+    **Reduce channel count** to lower the GPU memory footprint:
+
+    ```bash
+    export NCCL_MAX_NCHANNELS=4
+    ```
+
+    **Check available GPU memory** before init:
+
+    ```c
+    size_t free, total;
+    cudaMemGetInfo(&free, &total);
+    printf("Free: %zu MB / Total: %zu MB\n", free >> 20, total >> 20);
+    ```
+
+    **Avoid initializing multiple communicators simultaneously** if memory is constrained. Initialize and use communicators sequentially when possible.
+
+    **Check for leaked allocations** from previous runs — CUDA contexts and memory are not automatically freed on process exit if the application aborts. Use `nvidia-smi` to confirm no other processes are holding GPU memory.
+  </Accordion>
+
+  <Accordion title="Slow performance — lower than expected bandwidth">
+    **Symptom:** Measured bandwidth from nccl-tests or application profiling is significantly below the expected hardware limit.
+
+    **Causes and fixes:**
+
+    **Wrong transport selected** — the most common performance problem. NCCL may fall back to socket transport instead of using NVLink or InfiniBand. Check:
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    export NCCL_DEBUG_SUBSYS=INIT,NET
+    ```
+
+    Look for `NET/IB : Using` (InfiniBand) or `NVLink` in the output. If you see `NET/Socket`, NVLink or IB was not detected or was excluded.
+
+    **GPU Direct RDMA disabled** — look for `GPU Direct RDMA Disabled for HCA`. This forces data to route through the CPU, roughly halving bandwidth on IB links. Verify that the `nv_peer_mem` or `nvidia-peermem` driver is loaded:
+
+    ```bash
+    lsmod | grep nv_peer_mem
+    lsmod | grep nvidia_peermem
+    ```
+
+    **Insufficient channels** — too few channels reduces parallelism. Check the `Channel XX/NN` lines in the `INFO` output. If `NN` is lower than expected, try:
+
+    ```bash
+    export NCCL_MIN_NCHANNELS=8
+    ```
+
+    **Wrong algorithm or protocol** — for specific sizes, the default selection may not be optimal. Test alternatives:
+
+    ```bash
+    export NCCL_ALGO=Ring
+    export NCCL_PROTO=Simple
+    ```
+
+    **NUMA affinity issues** — if GPUs and NICs are on different NUMA nodes, PCIe traffic crosses the interconnect. Check `NCCL_DEBUG=INFO` for `PATH` lines showing NIC-to-GPU distance, and verify NUMA topology with `lstopo` or `nvidia-smi topo -m`.
+  </Accordion>
+
+  <Accordion title="ncclInvalidUsage errors">
+    **Symptom:** A collective or send/recv call returns `ncclInvalidUsage` (error code 5).
+
+    **Common causes:**
+
+    **Mismatched send and recv sizes** — in `ncclSend`/`ncclRecv` pairs, every send must have a matching receive with the same element count and data type. A size mismatch causes `ncclInvalidUsage`.
+
+    **Wrong group nesting** — `ncclGroupStart` and `ncclGroupEnd` must be balanced. Nested groups are not supported. Each `ncclGroupStart` must be followed by exactly one `ncclGroupEnd`.
+
+    ```c
+    // Correct
+    ncclGroupStart();
+    ncclSend(sendbuf, count, ncclFloat, peer, comm, stream);
+    ncclRecv(recvbuf, count, ncclFloat, peer, comm, stream);
+    ncclGroupEnd();
+
+    // Incorrect: nested groups
+    ncclGroupStart();
+    ncclGroupStart(); // NOT supported
+    ...
+    ```
+
+    **Calling collectives on a destroyed communicator** — after `ncclCommDestroy` or `ncclCommAbort`, the communicator handle is invalid. Check that communicator lifetime exceeds all uses.
+
+    **Mismatched communicator across ranks** — all ranks in a communicator must call the same collective with the same parameters. Verify that every rank executes the same operation.
+
+    Use `ncclGetLastError(comm)` to retrieve a descriptive error message:
+
+    ```c
+    if (ret != ncclSuccess) {
+        fprintf(stderr, "%s\n", ncclGetLastError(comm));
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="ncclRemoteError — network connectivity issues">
+    **Symptom:** A collective returns `ncclRemoteError` (error code 6), meaning a remote rank reported a failure.
+
+    **Causes and fixes:**
+
+    `ncclRemoteError` indicates that another rank in the communicator encountered an error and propagated it. The originating rank will have a `NCCL WARN` message with more detail. Collect `NCCL_DEBUG=WARN` logs from all ranks and identify which rank emitted the first warning.
+
+    **IB link errors** — look for `Got completion with error` in the IB transport log. These are usually caused by link flap, incorrect MTU, or misconfigured QoS settings.
+
+    ```bash
+    # Check IB link state on all nodes
+    ibstat
+    ```
+
+    **Network packet loss** — even occasional drops cause IB retransmissions that can escalate to `ncclRemoteError`. Check `perfquery` output for error counters:
+
+    ```bash
+    perfquery -x 0 mlx5_0 1
+    ```
+
+    **Process crash on a remote rank** — if a remote rank exits abnormally, the remaining ranks receive `ncclRemoteError`. Check for core dumps or out-of-memory kills via `dmesg`.
+  </Accordion>
+
+  <Accordion title="Multi-node issues">
+    **Symptom:** NCCL works within a single node but fails or hangs when connecting across nodes.
+
+    **Diagnosis steps:**
+
+    1. Confirm all nodes can reach each other on the intended network interface:
+
+    ```bash
+    # From node 0, ping node 1 on the IB/RoCE interface
+    ping -I ib0 <node1-ib-ip>
+    ```
+
+    2. Set `NCCL_SOCKET_IFNAME` to the correct interface name prefix on all nodes:
+
+    ```bash
+    export NCCL_SOCKET_IFNAME=ib     # for IPoIB
+    export NCCL_SOCKET_IFNAME=ens    # for Ethernet
+    ```
+
+    3. If using a fixed bootstrap port via `NCCL_COMM_ID`, verify the port is open in both directions on all nodes:
+
+    ```bash
+    # On the root node (rank 0)
+    nc -l 12345 &
+    # From another node
+    nc <root-ip> 12345
+    ```
+
+    4. For IB, confirm the same HCAs are visible on all nodes and that the GID index is consistent:
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    export NCCL_DEBUG_SUBSYS=NET
+    # Look for: NET/IB : Using <hca>:<port>/RoCE
+    ```
+
+    If different nodes select different HCAs, pin the selection explicitly:
+
+    ```bash
+    export NCCL_IB_HCA=mlx5_0
+    ```
+
+    5. Check that the IB subnet manager is running and all ports are in `ACTIVE` state:
+
+    ```bash
+    ibstat | grep State
+    ```
+
+    <Warning>
+    On RoCE networks, ensure all nodes use the same GID index. Mismatched `NCCL_IB_GID_INDEX` values across nodes will cause connection failures.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="Topology detection failures">
+    **Symptom:** NCCL selects a suboptimal transport, or logs show warnings about topology during init.
+
+    **Causes and fixes:**
+
+    In virtualized or containerized environments, NCCL may not correctly detect NVLink or PCIe topology. Provide an explicit topology file:
+
+    ```bash
+    # First, dump the detected topology from a working bare-metal run
+    export NCCL_TOPO_DUMP_FILE=/tmp/nccl-topo.xml
+    ./my_app
+
+    # Then use that file in subsequent runs
+    export NCCL_TOPO_FILE=/tmp/nccl-topo.xml
+    ```
+
+    If topology detection produces warnings about CPU affinity, you can suppress them:
+
+    ```bash
+    export NCCL_IGNORE_CPU_AFFINITY=1
+    ```
+
+    To see the full topology graph search output, use:
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    export NCCL_DEBUG_SUBSYS=GRAPH
+    ```
+  </Accordion>
+
+  <Accordion title="Errors after upgrading NCCL">
+    **Symptom:** Application worked before a NCCL upgrade but now returns errors or behaves differently.
+
+    **Checks:**
+
+    1. Verify all nodes are running the same NCCL version:
+
+    ```bash
+    NCCL_DEBUG=VERSION mpirun -np $NRANKS ./my_app 2>&1 | sort -u | grep NCCL
+    ```
+
+    2. Check that any external plugins (`NCCL_NET_PLUGIN`, `NCCL_TUNER_PLUGIN`) are compatible with the new version. Plugin API versions are logged at `INFO` level:
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    export NCCL_DEBUG_SUBSYS=INIT,NET
+    ```
+
+    Look for `Successfully loaded external network plugin` to confirm the plugin loaded, or `External network plugin ... is unsupported` to identify version incompatibility.
+
+    3. Review the NCCL changelog for behavior changes affecting your configuration, particularly around default values for tuning parameters.
+  </Accordion>
+</AccordionGroup>
+
+## Quick reference checklist
+
+Use this checklist when diagnosing any NCCL problem:
+
+```bash
+# Step 1: Enable INFO logging on all ranks
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_FILE=/tmp/nccl-%h-%p.log
+
+# Step 2: Run the failing application
+mpirun -np $NRANKS ./my_app
+
+# Step 3: Check logs on rank 0
+grep "NCCL WARN" /tmp/nccl-*.log
+
+# Step 4: Check transport selection
+grep -E "NET/IB|NET/Socket|NVLink|GPU Direct" /tmp/nccl-*.log
+
+# Step 5: Check environment variable values as read
+grep "set by environment" /tmp/nccl-*.log
+```
+
+If the problem persists after working through these steps, reproduce it with the [nccl-tests](https://github.com/NVIDIA/nccl-tests/) benchmark (using the same `NCCL_*` environment) to isolate whether the issue is in NCCL itself or in application code.

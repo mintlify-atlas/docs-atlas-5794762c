@@ -1,0 +1,234 @@
+---
+title: "Building a custom NCCL performance tuner plugin"
+description: "Implement ncclTuner_t to customize NCCL's algorithm and protocol selection by modifying cost tables per collective type, message size, and GPU topology."
+---
+
+NCCL selects algorithms and protocols for each collective operation based on internal cost tables. A tuner plugin lets you modify those tables at runtime—setting costs to `0.0` to force a particular combination, or to `NCCL_ALGO_PROTO_IGNORE` to disable one entirely—without recompiling NCCL. The plugin is loaded as a shared library, receives topology information during initialization, and is consulted on each collective operation.
+
+## The ncclTuner_t interface
+
+Your plugin must implement three functions and export them as a versioned struct symbol. Copy the `ncclTuner_t` definition from `nccl/src/include/plugin/nccl_tuner.h` (or the forked `tuner.h` from the example directories) into your plugin's own headers.
+
+```c
+// Initialize the tuner plugin
+ncclResult_t (*init)(size_t nRanks, size_t nNodes,
+                     ncclDebugLogger_t logFunction,
+                     void **context);
+
+// Get and modify collective operation cost information
+ncclResult_t (*getCollInfo)(void* context, ncclFunc_t collType, size_t nBytes,
+                            int numPipeOps, float** collCostTable,
+                            int numAlgo, int numProto,
+                            int regBuff, int* nChannels);
+
+// Clean up plugin resources
+ncclResult_t (*destroy)(void* context);
+```
+
+### Plugin versioning
+
+Export your implementation as the current versioned symbol. NCCL looks for `ncclTunerPlugin_v4`:
+
+```c
+const ncclTuner_v4_t ncclTunerPlugin_v4 = {
+    .name         = "YourPluginName",
+    .init         = yourInitFunction,
+    .getCollInfo  = yourGetCollInfoFunction,
+    .destroy      = yourDestroyFunction
+};
+```
+
+NCCL supports multiple plugin interface versions. Providing multiple versioned symbols in your library lets a single compiled plugin work across a range of NCCL versions.
+
+## Function reference
+
+<AccordionGroup>
+  <Accordion title="init">
+    Called once when the communicator is created. Use this function to allocate plugin state and read topology information.
+
+    ```c
+    ncclResult_t init(size_t nRanks, size_t nNodes,
+                      ncclDebugLogger_t logFunction,
+                      void **context);
+    ```
+
+    - `nRanks` — Total number of ranks in the communicator.
+    - `nNodes` — Total number of nodes. Use this together with `nRanks` to distinguish single-node from multi-node scenarios.
+    - `logFunction` — NCCL logging callback for consistent debug output.
+    - `context` — Output. Return an opaque pointer to your plugin state. This pointer is passed back on every subsequent call.
+
+    Return `ncclSuccess` on success. Returning an error from `init` is the only safe place to signal a fatal plugin problem; errors from `getCollInfo` carry heavy performance penalties.
+  </Accordion>
+
+  <Accordion title="getCollInfo">
+    Called before each collective operation so the plugin can adjust cost table entries and optionally override the channel count.
+
+    ```c
+    ncclResult_t getCollInfo(void* context, ncclFunc_t collType, size_t nBytes,
+                             int numPipeOps, float** collCostTable,
+                             int numAlgo, int numProto,
+                             int regBuff, int* nChannels);
+    ```
+
+    - `context` — The opaque pointer returned by `init`.
+    - `collType` — The collective being performed (e.g., AllReduce, AllGather).
+    - `nBytes` — Message size in bytes.
+    - `numPipeOps` — Number of pipelined operations.
+    - `collCostTable` — A 2-D array of shape `[numAlgo][numProto]` containing floating-point costs. Modify entries in-place.
+    - `numAlgo` — Number of algorithm slots in the cost table.
+    - `numProto` — Number of protocol slots in the cost table.
+    - `regBuff` — Non-zero if registered buffers are in use.
+    - `nChannels` — In/out. Contains NCCL's default channel count. Override it or leave it unchanged.
+
+    Return `ncclSuccess` even when you choose not to modify anything. Returning an error here forces NCCL to fall back and incurs significant overhead.
+  </Accordion>
+
+  <Accordion title="destroy">
+    Called when the communicator is destroyed. Release all resources allocated in `init`.
+
+    ```c
+    ncclResult_t destroy(void* context);
+    ```
+
+    Return `ncclSuccess` on success. Returning an error from `destroy` is acceptable for cleanup failures.
+  </Accordion>
+</AccordionGroup>
+
+## Cost table modification
+
+The `collCostTable` passed to `getCollInfo` is a 2-D array indexed by `[algorithm][protocol]`. Each cell holds a floating-point cost: lower values mean NCCL will prefer that combination.
+
+```c
+// Make Ring + Simple the most preferred option
+collCostTable[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE] = 0.0f;
+
+// Disable Tree + LL128 entirely
+collCostTable[NCCL_ALGO_TREE][NCCL_PROTO_LL128] = NCCL_ALGO_PROTO_IGNORE;
+
+// Use relative costs to express preferences between options
+collCostTable[NCCL_ALGO_RING][NCCL_PROTO_LL]     = 1.0f;
+collCostTable[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE]  = 2.0f;
+```
+
+| Cost value | Effect |
+|---|---|
+| `0.0` | Highest preference; NCCL will select this combination when possible |
+| Positive float | Normal cost; NCCL selects the combination with the lowest overall cost |
+| `NCCL_ALGO_PROTO_IGNORE` | Disables this algorithm/protocol combination entirely |
+
+## Channel management
+
+The `nChannels` output parameter controls how many NCCL channels are used for the operation. You can implement dynamic channel selection based on message size or topology:
+
+```c
+// Use more channels for large messages
+if (nBytes > 1024 * 1024) {
+    *nChannels = 8;
+} else {
+    *nChannels = 2;
+}
+
+// Or leave unchanged to preserve NCCL defaults
+// (do not modify *nChannels)
+```
+
+## Multi-GPU and multi-node considerations
+
+The `nRanks` and `nNodes` values provided to `init` let you tailor tuning to the actual deployment topology:
+
+```c
+ncclResult_t init(size_t nRanks, size_t nNodes,
+                  ncclDebugLogger_t logFunction, void **context) {
+    MyContext* ctx = malloc(sizeof(MyContext));
+    ctx->ranksPerNode = nRanks / nNodes;
+    ctx->isMultiNode  = (nNodes > 1);
+    *context = ctx;
+    return ncclSuccess;
+}
+```
+
+Use this information in `getCollInfo` to, for example, apply different cost adjustments for single-node versus multi-node runs, or to scale channel counts based on available hardware.
+
+## Building a plugin
+
+The NCCL repository includes two starter plugin implementations under `plugins/tuner/`:
+
+<CodeGroup>
+
+```bash example plugin
+cd plugins/tuner/example/
+make
+```
+
+```bash basic plugin
+cd plugins/tuner/basic/
+make
+```
+
+</CodeGroup>
+
+The `example/` plugin provides a CSV-based configuration system suitable for customization. The `basic/` plugin is a minimal clean-slate starting point. Both Makefiles produce a `.so` shared library.
+
+Build requirements:
+- GCC or a compatible C compiler
+- Make
+- NCCL headers (included in the `nccl/` subdirectory of each plugin directory)
+
+## Loading the plugin
+
+<Steps>
+  <Step title="Add the plugin to the library path">
+    ```bash
+    export LD_LIBRARY_PATH=/path/to/your/plugin:$LD_LIBRARY_PATH
+    ```
+  </Step>
+  <Step title="Set NCCL_TUNER_PLUGIN">
+    Any of the following forms are accepted:
+
+    ```bash
+    export NCCL_TUNER_PLUGIN=example
+    export NCCL_TUNER_PLUGIN=libnccl-tuner-example.so
+    export NCCL_TUNER_PLUGIN=/path/to/your/plugin/libnccl-tuner-example.so
+    ```
+
+    NCCL will discover and load the plugin based on the exported `ncclTunerPlugin_vX` symbol name.
+  </Step>
+</Steps>
+
+## Debugging
+
+Enable NCCL's debug logging to trace tuner plugin activity:
+
+```bash
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=TUNING
+```
+
+Within your plugin, use the `ncclDebugLogger_t` function passed to `init` for output that integrates cleanly with NCCL's log stream:
+
+```c
+static ncclDebugLogger_t pluginLog;
+
+ncclResult_t init(size_t nRanks, size_t nNodes,
+                  ncclDebugLogger_t logFunction, void **context) {
+    pluginLog = logFunction;
+    pluginLog(NCCL_LOG_INFO, NCCL_ALL, __FILE__, __LINE__,
+              "Tuner plugin initialized: %zu ranks, %zu nodes", nRanks, nNodes);
+    ...
+}
+```
+
+<Note>
+Avoid excessive log output in production code. The logging function is not free, and calling it on every `getCollInfo` invocation will impact collective performance.
+</Note>
+
+## Error handling
+
+| Code | When to return |
+|---|---|
+| `ncclSuccess` | Operation succeeded, or the plugin chose not to modify anything in `getCollInfo`. |
+| `ncclInternalError` | A plugin-specific error occurred. Only advisable from `init` and `destroy`; returning an error from `getCollInfo` forces NCCL to skip the plugin for that call and incurs significant overhead. |
+
+<Warning>
+Returning a non-success code from `getCollInfo` is strongly discouraged. The penalty for a failed `getCollInfo` call can be severe because NCCL must handle the fallback path on every affected collective operation. Reserve non-success returns for `init` and `destroy` only.
+</Warning>

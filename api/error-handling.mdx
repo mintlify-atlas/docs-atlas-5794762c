@@ -1,0 +1,178 @@
+---
+title: "NCCL error handling and ncclResult_t reference"
+description: "All ncclResult_t return codes with meanings, plus ncclGetErrorString, ncclGetLastError, ncclCommGetAsyncError, and the NCCL_VERSION macro formula."
+---
+
+Every NCCL function returns `ncclResult_t`. Callers should check this value on every call; ignoring it can cause silent data corruption or hangs that are difficult to diagnose. For richer context, `ncclGetLastError` returns a human-readable string that describes the most recent error on a specific communicator, and `ncclCommGetAsyncError` lets polling-mode applications detect errors that surface after the original call returned.
+
+---
+
+## ncclResult_t values
+
+| Value | Integer | Meaning |
+|---|---|---|
+| `ncclSuccess` | `0` | Operation completed without error. |
+| `ncclUnhandledCudaError` | `1` | A CUDA API call inside NCCL returned an error that NCCL does not specifically handle. |
+| `ncclSystemError` | `2` | A system-level error occurred (e.g. a network transport failure or an OS call failure). |
+| `ncclInternalError` | `3` | An unexpected internal NCCL error. If reproducible, this is likely a bug in NCCL. |
+| `ncclInvalidArgument` | `4` | One or more arguments passed to a NCCL function are invalid (null pointers, out-of-range values, mismatched counts or types). |
+| `ncclInvalidUsage` | `5` | The API was called in a way that violates NCCL's usage contract (e.g. mismatched `ncclGroupStart`/`ncclGroupEnd`, using a destroyed communicator). |
+| `ncclRemoteError` | `6` | An error occurred on a remote peer. The local rank cannot make progress until the issue on the remote side is resolved. |
+| `ncclInProgress` | `7` | The operation has been initiated but has not yet completed. Returned by non-blocking communicator APIs such as `ncclCommFinalize`. |
+| `ncclTimeout` | `8` | The operation exceeded its allowed time limit. |
+
+<Note>
+  `ncclNumResults` (value `9`) is a sentinel marking the count of defined error
+  codes. It is not a valid return value from any NCCL function.
+</Note>
+
+---
+
+## ncclGetErrorString
+
+Returns a constant string describing a given result code. The returned pointer
+is valid for the lifetime of the process and must not be freed.
+
+```c
+const char* ncclGetErrorString(ncclResult_t result);
+```
+
+<ParamField path="result" type="ncclResult_t" required>
+  The result code to describe.
+</ParamField>
+
+#### Example
+
+```c
+ncclResult_t res = ncclAllReduce(...);
+if (res != ncclSuccess) {
+    fprintf(stderr, "NCCL error: %s\n", ncclGetErrorString(res));
+}
+```
+
+---
+
+## ncclGetLastError
+
+Returns the most recent human-readable error message recorded on the given
+communicator. Unlike `ncclGetErrorString`, the message may include contextual
+details such as the operation that failed and why.
+
+```c
+const char* ncclGetLastError(ncclComm_t comm);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator to query. Pass `NULL` to retrieve the last global error not
+  associated with a specific communicator.
+</ParamField>
+
+<Note>
+  The returned string is owned by NCCL and may be overwritten by subsequent
+  NCCL calls on the same communicator. Copy it if you need to retain it beyond
+  the next NCCL call.
+</Note>
+
+---
+
+## ncclCommGetAsyncError
+
+Check whether a communicator has encountered an asynchronous error since the
+last check. Use this in non-blocking polling loops.
+
+```c
+ncclResult_t ncclCommGetAsyncError(
+    ncclComm_t    comm,
+    ncclResult_t* asyncError
+);
+```
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator to inspect.
+</ParamField>
+
+<ParamField path="asyncError" type="ncclResult_t*" required>
+  On return, set to `ncclSuccess` if no async error is pending, or to the
+  relevant error code otherwise.
+</ParamField>
+
+#### Non-blocking poll pattern
+
+```c
+ncclResult_t asyncErr;
+do {
+    // do other work ...
+    NCCLCHECK(ncclCommGetAsyncError(comm, &asyncErr));
+} while (asyncErr == ncclInProgress);
+
+if (asyncErr != ncclSuccess) {
+    fprintf(stderr, "Async error: %s\n", ncclGetLastError(comm));
+    ncclCommAbort(comm);
+}
+```
+
+---
+
+## ncclGetVersion
+
+Retrieve the version of the NCCL library that is loaded at runtime, encoded as
+a single integer.
+
+```c
+ncclResult_t ncclGetVersion(int* version);
+```
+
+<ParamField path="version" type="int*" required>
+  On return, contains the NCCL version code. Decode it using the
+  `NCCL_VERSION` macro.
+</ParamField>
+
+### NCCL_VERSION macro
+
+```c
+#define NCCL_VERSION(X, Y, Z) \
+    (((X) <= 2 && (Y) <= 8) ? (X)*1000 + (Y)*100 + (Z) \
+                             : (X)*10000 + (Y)*100 + (Z))
+```
+
+For NCCL 2.9.0 and later (where minor > 8 is possible), the encoding is
+`X * 10000 + Y * 100 + Z`. For older releases it was `X * 1000 + Y * 100 + Z`.
+
+```c
+int version;
+NCCLCHECK(ncclGetVersion(&version));
+int major = version / 10000;
+int minor = (version % 10000) / 100;
+int patch = version % 100;
+printf("NCCL %d.%d.%d\n", major, minor, patch);
+```
+
+---
+
+## Error-checking patterns
+
+### Abort on error (recommended for training)
+
+```c
+#define NCCLCHECK(cmd) do {                          \
+    ncclResult_t res = (cmd);                        \
+    if (res != ncclSuccess) {                        \
+        fprintf(stderr, "NCCL failure %s:%d '%s'\n",\
+                __FILE__, __LINE__,                  \
+                ncclGetErrorString(res));            \
+        exit(EXIT_FAILURE);                          \
+    }                                                \
+} while(0)
+```
+
+### When to use ncclGetLastError
+
+Call `ncclGetLastError(comm)` immediately after receiving a non-`ncclSuccess`
+result to obtain the richest available error description before any subsequent
+NCCL call can overwrite it.
+
+<Warning>
+  `ncclRemoteError` means the failure originated on a peer. The local
+  communicator may still be usable. Inspect the peer's logs, then call
+  `ncclCommAbort` if recovery is not possible.
+</Warning>

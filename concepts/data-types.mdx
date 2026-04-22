@@ -1,0 +1,195 @@
+---
+title: "NCCL data types and reduction operators: full reference"
+description: "NCCL supports twelve numeric data types and five built-in reduction operators. Custom pre-multiply operators can be created per communicator and data type."
+---
+
+Every NCCL collective or point-to-point call that moves typed data requires a `ncclDataType_t` argument. Reduction operations additionally require an `ncclRedOp_t` to specify how elements from different ranks are combined. Choosing the right type and operator directly affects both the correctness of results and the performance of operations.
+
+## Data types — ncclDataType_t
+
+The full enum as defined in `nccl.h.in`:
+
+```c
+typedef enum {
+    ncclInt8       = 0,  ncclChar       = 0,   // 8-bit signed integer (alias: ncclChar)
+    ncclUint8      = 1,                         // 8-bit unsigned integer
+    ncclInt32      = 2,  ncclInt        = 2,   // 32-bit signed integer (alias: ncclInt)
+    ncclUint32     = 3,                         // 32-bit unsigned integer
+    ncclInt64      = 4,                         // 64-bit signed integer
+    ncclUint64     = 5,                         // 64-bit unsigned integer
+    ncclFloat16    = 6,  ncclHalf       = 6,   // 16-bit IEEE float (alias: ncclHalf)
+    ncclFloat32    = 7,  ncclFloat      = 7,   // 32-bit IEEE float (alias: ncclFloat)
+    ncclFloat64    = 8,  ncclDouble     = 8,   // 64-bit IEEE float (alias: ncclDouble)
+    ncclBfloat16   = 9,                         // 16-bit bfloat16 (requires CUDA 11+)
+    ncclFloat8e4m3 = 10,                        // 8-bit FP8 E4M3 (requires CUDA 11.8+)
+    ncclFloat8e5m2 = 11,                        // 8-bit FP8 E5M2 (requires CUDA 11.8+)
+    ncclNumTypes   = 12
+} ncclDataType_t;
+```
+
+<Note>
+`ncclBfloat16` requires CUDA Runtime 11.0 or later. `ncclFloat8e4m3` and `ncclFloat8e5m2` require CUDA Runtime 11.8 or later with C++ compilation.
+</Note>
+
+### Type reference
+
+| Canonical name | Alias | Size | Range / precision |
+|---|---|---|---|
+| `ncclInt8` | `ncclChar` | 1 byte | −128 to 127 |
+| `ncclUint8` | — | 1 byte | 0 to 255 |
+| `ncclInt32` | `ncclInt` | 4 bytes | −2³¹ to 2³¹−1 |
+| `ncclUint32` | — | 4 bytes | 0 to 2³²−1 |
+| `ncclInt64` | — | 8 bytes | −2⁶³ to 2⁶³−1 |
+| `ncclUint64` | — | 8 bytes | 0 to 2⁶⁴−1 |
+| `ncclFloat16` | `ncclHalf` | 2 bytes | ~3.3×10⁻⁵ to 65504, 3 decimal digits |
+| `ncclFloat32` | `ncclFloat` | 4 bytes | ~1.2×10⁻³⁸ to 3.4×10³⁸, 7 decimal digits |
+| `ncclFloat64` | `ncclDouble` | 8 bytes | ~5×10⁻³²⁴ to 1.8×10³⁰⁸, 15 decimal digits |
+| `ncclBfloat16` | — | 2 bytes | Same exponent range as float32, 2 decimal digits |
+| `ncclFloat8e4m3` | — | 1 byte | 4-bit exponent, 3-bit mantissa |
+| `ncclFloat8e5m2` | — | 1 byte | 5-bit exponent, 2-bit mantissa |
+
+## Reduction operators — ncclRedOp_t
+
+```c
+typedef enum {
+    ncclSum    = 0,  // element-wise sum
+    ncclProd   = 1,  // element-wise product
+    ncclMax    = 2,  // element-wise maximum
+    ncclMin    = 3,  // element-wise minimum
+    ncclAvg    = 4,  // element-wise average (sum / nranks)
+    ncclNumOps = 5,  // sentinel: count of built-in ops; also minimum dynamic op value
+    ncclMaxRedOp = 0x7fffffff >> (32 - 8 * sizeof(ncclRedOp_dummy_t))
+} ncclRedOp_t;
+```
+
+<Note>
+Dynamic reduction operators created by `ncclRedOpCreatePreMulSum` have values greater than or equal to `ncclNumOps` (5) and up to `ncclMaxRedOp`.
+</Note>
+
+### Operator behavior
+
+| Operator | Operation | Floating-point note |
+|---|---|---|
+| `ncclSum` | `result = a + b + c + …` | Order of accumulation is not guaranteed; results may vary by run. |
+| `ncclProd` | `result = a * b * c * …` | Order not guaranteed. |
+| `ncclMax` | `result = max(a, b, c, …)` | For integers, returns the largest value. |
+| `ncclMin` | `result = min(a, b, c, …)` | For integers, returns the smallest value. |
+| `ncclAvg` | `result = sum(a, b, c, …) / nranks` | Divides by rank count, not element count. |
+
+## Custom reduction — ncclRedOpCreatePreMulSum
+
+`ncclRedOpCreatePreMulSum` creates a custom reduction operator that multiplies each element by a scalar before reducing by summation. It is bound to a specific communicator and data type.
+
+```c
+/*
+ * Creates a reduction operator that pre-multiplies inputs by *scalar*
+ * before summing them. Bound to comm and datatype.
+ * residence controls when *scalar* is dereferenced.
+ */
+ncclResult_t ncclRedOpCreatePreMulSum(ncclRedOp_t *op,
+                                       void *scalar,
+                                       ncclDataType_t datatype,
+                                       ncclScalarResidence_t residence,
+                                       ncclComm_t comm);
+
+/*
+ * Destroys a dynamic operator. Safe to call as soon as the last NCCL
+ * function that uses it has returned.
+ */
+ncclResult_t ncclRedOpDestroy(ncclRedOp_t op, ncclComm_t comm);
+```
+
+Usage:
+
+```c
+float learning_rate = 0.001f;
+ncclRedOp_t scaled_sum;
+
+// Scalar is on the host; dereferenced immediately before this call returns
+ncclRedOpCreatePreMulSum(&scaled_sum, &learning_rate,
+                          ncclFloat32, ncclScalarHostImmediate, comm);
+
+// Use exactly like any built-in ncclRedOp_t
+ncclAllReduce(sendbuff, recvbuff, count, ncclFloat32, scaled_sum, comm, stream);
+
+// Destroy after the AllReduce call above has returned
+ncclRedOpDestroy(scaled_sum, comm);
+```
+
+## Scalar residence — ncclScalarResidence_t
+
+When creating a custom operator, the `residence` parameter controls where the scalar lives and when NCCL reads it:
+
+```c
+typedef enum {
+    /* Scalar is in device-visible memory; NCCL reads it during collective
+     * execution on the GPU. The memory must remain valid until the
+     * collective completes. */
+    ncclScalarDevice = 0,
+
+    /* Scalar is in host-visible memory; NCCL reads and copies it before
+     * ncclRedOpCreatePreMulSum returns. The pointer need not remain
+     * valid after the call. */
+    ncclScalarHostImmediate = 1
+} ncclScalarResidence_t;
+```
+
+<Tabs>
+  <Tab title="ncclScalarDevice">
+    Use when the scalar changes between collective calls and you want the GPU to read the latest value at execution time. The scalar buffer must remain valid on the device until the collective has finished.
+
+    ```c
+    float *d_scale;
+    cudaMalloc(&d_scale, sizeof(float));
+
+    ncclRedOp_t op;
+    // NCCL will read d_scale from the GPU during the collective
+    ncclRedOpCreatePreMulSum(&op, d_scale, ncclFloat32,
+                              ncclScalarDevice, comm);
+
+    // Update the scalar before each collective if needed
+    float new_scale = 0.5f;
+    cudaMemcpy(d_scale, &new_scale, sizeof(float), cudaMemcpyHostToDevice);
+    ncclAllReduce(sendbuff, recvbuff, count, ncclFloat32, op, comm, stream);
+
+    ncclRedOpDestroy(op, comm);
+    cudaFree(d_scale);
+    ```
+  </Tab>
+  <Tab title="ncclScalarHostImmediate">
+    Use when the scalar is a compile-time or pre-computed constant. NCCL captures the value immediately, so the host variable may be freed or go out of scope after the `ncclRedOpCreatePreMulSum` call.
+
+    ```c
+    float learning_rate = 0.001f;
+    ncclRedOp_t op;
+
+    // NCCL reads learning_rate before this call returns
+    ncclRedOpCreatePreMulSum(&op, &learning_rate, ncclFloat32,
+                              ncclScalarHostImmediate, comm);
+
+    // learning_rate no longer needs to stay in scope
+    ncclAllReduce(sendbuff, recvbuff, count, ncclFloat32, op, comm, stream);
+    ncclRedOpDestroy(op, comm);
+    ```
+  </Tab>
+</Tabs>
+
+## Choosing a data type
+
+<AccordionGroup>
+  <Accordion title="Training with mixed precision (float16 / bfloat16)">
+    `ncclFloat16` (`ncclHalf`) and `ncclBfloat16` reduce wire bandwidth by 2× compared to `ncclFloat32`. `ncclBfloat16` is generally preferred for training because it has the same exponent range as float32 and is less susceptible to overflow, at the cost of lower mantissa precision.
+
+    ```c
+    // Gradient all-reduce in bfloat16
+    ncclAllReduce(grad_bf16, grad_bf16, count,
+                  ncclBfloat16, ncclSum, comm, stream);
+    ```
+  </Accordion>
+  <Accordion title="FP8 for inference (float8e4m3 / float8e5m2)">
+    `ncclFloat8e4m3` and `ncclFloat8e5m2` halve bandwidth again relative to float16. They are primarily useful for inference workloads and quantized training, where the reduced precision is acceptable.
+  </Accordion>
+  <Accordion title="Integer types for indices and counts">
+    Use `ncclInt32` / `ncclUint32` or `ncclInt64` / `ncclUint64` with `ncclSum`, `ncclMax`, or `ncclMin` for histogram aggregation, counting, or max-index operations where floating-point rounding is undesirable.
+  </Accordion>
+</AccordionGroup>

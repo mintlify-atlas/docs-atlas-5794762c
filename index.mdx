@@ -1,97 +1,67 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "NCCL: Optimized Multi-GPU Communication Library"
+description: "NCCL is NVIDIA's high-performance library for multi-GPU collective and point-to-point communication over NVLink, PCIe, and InfiniBand networks."
 ---
 
-## Setting up
+NCCL (pronounced "Nickel") is a stand-alone library of standard communication routines for GPUs, implementing all-reduce, all-gather, reduce, broadcast, reduce-scatter, as well as any send/receive based communication pattern. It is optimized for high bandwidth on platforms using PCIe, NVLink, NVswitch, and networking using InfiniBand Verbs or TCP/IP sockets — and is the communication backbone behind most large-scale deep learning training systems.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Build from source" icon="hammer" href="/getting-started/build">
+    Compile NCCL for your CUDA version and target GPU architecture.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/getting-started/quickstart">
+    Write your first multi-GPU collective operation in minutes.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Core concepts" icon="book" href="/concepts/communicators">
+    Understand communicators, collectives, and group semantics.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API reference" icon="code" href="/api/communicator-init">
+    Full C API reference for every NCCL function and type.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What NCCL provides
 
-Everything you need to create world-class documentation.
+NCCL exposes a C API built around three key abstractions: **communicators** (groups of GPUs that can communicate), **collective operations** (all-reduce, broadcast, gather, scatter, etc.), and **point-to-point messaging** (send/receive between specific GPU pairs).
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="Collective operations" icon="arrows-spin" href="/concepts/collectives">
+    AllReduce, AllGather, ReduceScatter, Broadcast, Reduce, Gather, Scatter, AlltoAll
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Point-to-point" icon="arrow-right-arrow-left" href="/concepts/point-to-point">
+    Flexible send/receive between any pair of ranks in a communicator
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="RMA & symmetric memory" icon="memory" href="/advanced/symmetric-memory">
+    One-sided put, signal, and wait operations via registered memory windows
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Device API" icon="microchip" href="/advanced/device-api">
+    Perform inter-GPU communication directly from within CUDA kernels
   </Card>
-</Columns>
+  <Card title="Plugin system" icon="puzzle-piece" href="/plugins/overview">
+    Extend NCCL with custom network transports and performance tuners
+  </Card>
+  <Card title="Python bindings" icon="python" href="/advanced/python-bindings">
+    High-level Pythonic API and low-overhead Cython bindings via nccl4py
+  </Card>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Build or install NCCL">
+    Download a pre-built binary from [developer.nvidia.com/nccl](https://developer.nvidia.com/nccl) or build from source for your specific CUDA version and GPU architecture. See [Build from source](/getting-started/build) and [Install](/getting-started/install).
+  </Step>
+  <Step title="Create a communicator">
+    Use `ncclGetUniqueId` and `ncclCommInitRank` to establish a communicator across all participating GPUs or processes. See [Communicators](/concepts/communicators).
+  </Step>
+  <Step title="Run collective operations">
+    Call `ncclAllReduce`, `ncclBroadcast`, or any other collective on each rank. Wrap multi-GPU single-process calls in `ncclGroupStart` / `ncclGroupEnd`. See [Quickstart](/getting-started/quickstart).
+  </Step>
+  <Step title="Clean up">
+    Call `ncclCommFinalize` and `ncclCommDestroy` when your application is done to free all communicator resources.
+  </Step>
+</Steps>
+
+<Note>
+  NCCL 2.30 introduces **communicator grow/shrink**, **symmetric memory windows** for one-sided RMA, and **device-side APIs** for kernel-level communication. See [Advanced Features](/advanced/user-buffer-registration) for details.
+</Note>

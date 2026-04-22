@@ -1,0 +1,196 @@
+---
+title: "AllReduce, ReduceScatter, AllGather, AlltoAll API"
+description: "API reference for ncclAllReduce, ncclReduceScatter, ncclAllGather, and ncclAlltoAll in NCCL, with full parameter details and buffer size requirements."
+---
+
+These four collective operations distribute reduction or exchange work across all ranks in a communicator. Each call enqueues work on the provided CUDA stream and returns immediately; the operation completes asynchronously. Because NCCL may perform inter-CPU synchronization internally, each rank must call the function from a separate thread or process, or the calls must be wrapped in `ncclGroupStart`/`ncclGroupEnd`.
+
+---
+
+## ncclAllReduce
+
+Reduces `count` elements from every rank's `sendbuff` using `op`, then writes the identical result to every rank's `recvbuff`.
+
+```c
+ncclResult_t ncclAllReduce(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    ncclRedOp_t     op,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the input buffer. Must hold at least `count` elements of `datatype`.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the output buffer. Must hold at least `count` elements of `datatype`. Receives the reduced result on every rank.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements to reduce. Must be the same on all ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type (e.g. `ncclFloat32`, `ncclInt64`). Must match on all ranks.
+</ParamField>
+
+<ParamField path="op" type="ncclRedOp_t" required>
+  Reduction operator: `ncclSum`, `ncclProd`, `ncclMax`, `ncclMin`, `ncclAvg`, or a custom operator created with `ncclRedOpCreatePreMulSum`.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen if `sendbuff == recvbuff`. Both buffers must be at least `count * sizeof(datatype)` bytes.
+</Note>
+
+---
+
+## ncclReduceScatter
+
+Reduces `nranks * recvcount` elements across all ranks using `op`, then distributes the result so that rank `i` receives the `i`-th block of `recvcount` elements in its `recvbuff`.
+
+```c
+ncclResult_t ncclReduceScatter(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          recvcount,
+    ncclDataType_t  datatype,
+    ncclRedOp_t     op,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the input buffer. Must hold at least `nranks * recvcount` elements of `datatype`.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the output buffer for this rank's slice. Must hold at least `recvcount` elements.
+</ParamField>
+
+<ParamField path="recvcount" type="size_t" required>
+  Number of elements each rank receives. The total send size is `nranks * recvcount`.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. Must match on all ranks.
+</ParamField>
+
+<ParamField path="op" type="ncclRedOp_t" required>
+  Reduction operator.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen if `recvbuff == sendbuff + rank * recvcount` (element-indexed). `sendbuff` must hold at least `nranks * recvcount` elements.
+</Note>
+
+---
+
+## ncclAllGather
+
+Each rank contributes `sendcount` elements from its `sendbuff`. Every rank receives the concatenation of all contributions in `recvbuff`, with data from rank `i` placed at offset `i * sendcount`.
+
+```c
+ncclResult_t ncclAllGather(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          sendcount,
+    ncclDataType_t  datatype,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to this rank's contribution. Must hold at least `sendcount` elements.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the output buffer. Must hold at least `nranks * sendcount` elements.
+</ParamField>
+
+<ParamField path="sendcount" type="size_t" required>
+  Number of elements each rank sends. The total receive size is `nranks * sendcount`.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. Must match on all ranks.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **In-place semantics:** In-place operation will happen if `sendbuff == recvbuff + rank * sendcount` (element-indexed). `recvbuff` must hold at least `nranks * sendcount` elements.
+</Note>
+
+---
+
+## ncclAlltoAll
+
+Each rank sends `count` elements to every other rank and receives `count` elements from every other rank. Data destined for rank `j` is read from `sendbuff + j * count`; data arriving from rank `i` is written to `recvbuff + i * count`.
+
+```c
+ncclResult_t ncclAlltoAll(
+    const void*     sendbuff,
+    void*           recvbuff,
+    size_t          count,
+    ncclDataType_t  datatype,
+    ncclComm_t      comm,
+    cudaStream_t    stream
+);
+```
+
+<ParamField path="sendbuff" type="const void*" required>
+  Device pointer to the send buffer. Must hold at least `nranks * count` elements laid out as `nranks` consecutive blocks of `count` elements each, one per destination rank.
+</ParamField>
+
+<ParamField path="recvbuff" type="void*" required>
+  Device pointer to the receive buffer. Must hold at least `nranks * count` elements. The block at index `i` (offset `i * count`) holds data received from rank `i`.
+</ParamField>
+
+<ParamField path="count" type="size_t" required>
+  Number of elements exchanged between each pair of ranks.
+</ParamField>
+
+<ParamField path="datatype" type="ncclDataType_t" required>
+  Element type. Must match on all ranks.
+</ParamField>
+
+<ParamField path="comm" type="ncclComm_t" required>
+  Communicator handle.
+</ParamField>
+
+<ParamField path="stream" type="cudaStream_t" required>
+  CUDA stream on which to enqueue the operation.
+</ParamField>
+
+<Note>
+  **Buffer size requirements:** Both `sendbuff` and `recvbuff` must each be at least `nranks * count` elements. `ncclAlltoAll` does not define an in-place mode; use distinct buffers.
+</Note>

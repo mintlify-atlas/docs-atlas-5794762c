@@ -1,0 +1,128 @@
+---
+title: "Zero-copy transfers with NCCL user buffer registration"
+description: "Register GPU buffers once with ncclCommRegister to eliminate per-call overhead and enable zero-copy collective operations on pre-pinned memory."
+---
+
+User buffer registration lets NCCL operate directly on your pre-allocated GPU buffers instead of staging data through internal intermediate buffers. By calling `ncclCommRegister` once before your training loop, you pay the registration cost only at setup time and get lower latency plus reduced channel usage for every collective that follows. Registration is also a prerequisite for the symmetric memory and device API features.
+
+## Memory allocation
+
+NCCL provides `ncclMemAlloc` and `ncclMemFree` as replacements for `cudaMalloc` and `cudaFree`. Buffers allocated through these functions satisfy NCCL's internal alignment requirements and are compatible with registration and symmetric memory windows.
+
+```c
+// API signatures
+ncclResult_t ncclMemAlloc(void** ptr, size_t size);
+ncclResult_t ncclMemFree(void *ptr);
+```
+
+<Note>
+The actual allocated size may be larger than requested due to NCCL's internal granularity requirements. Always use `ncclMemFree` to release memory allocated by `ncclMemAlloc`.
+</Note>
+
+## Registration and deregistration
+
+```c
+// Register a CUDA buffer with a communicator
+ncclResult_t ncclCommRegister(const ncclComm_t comm, void* buff, size_t size, void** handle);
+
+// Release the registration
+ncclResult_t ncclCommDeregister(const ncclComm_t comm, void* handle);
+```
+
+`ncclCommRegister` returns an opaque `handle` that identifies the registration. Pass the same `comm` and `handle` to `ncclCommDeregister` when you are done. Deregistration must happen **before** freeing the buffer or destroying the communicator.
+
+## Full example: AllReduce with registered buffers
+
+The following code is taken from `docs/examples/04_user_buffer_registration/01_allreduce/main.cc`.
+
+<Steps>
+  <Step title="Allocate with ncclMemAlloc">
+    Use the NCCL allocator so buffers are aligned and registration-compatible.
+
+    ```cpp
+    size_t count = 1024 * 1024; // 1M float elements
+    size_t size_bytes = count * sizeof(float);
+
+    void *d_sendbuff;
+    void *d_recvbuff;
+    NCCLCHECK(ncclMemAlloc(&d_sendbuff, size_bytes));
+    NCCLCHECK(ncclMemAlloc(&d_recvbuff, size_bytes));
+    ```
+  </Step>
+
+  <Step title="Register buffers">
+    Pre-register both buffers before entering the communication loop.
+
+    ```cpp
+    void *send_handle;
+    void *recv_handle;
+    NCCLCHECK(ncclCommRegister(comm, d_sendbuff, size_bytes, &send_handle));
+    NCCLCHECK(ncclCommRegister(comm, d_recvbuff, size_bytes, &recv_handle));
+    ```
+  </Step>
+
+  <Step title="Run collectives">
+    Use registered buffers with any collective call. NCCL recognizes the registration and skips internal copies.
+
+    ```cpp
+    NCCLCHECK(ncclAllReduce(d_sendbuff, d_recvbuff, count, ncclFloat, ncclSum,
+                            comm, stream));
+    CUDACHECK(cudaStreamSynchronize(stream));
+    ```
+  </Step>
+
+  <Step title="Clean up in order">
+    Deregister buffers before freeing memory or destroying the communicator.
+
+    ```cpp
+    NCCLCHECK(ncclCommDeregister(comm, send_handle));
+    NCCLCHECK(ncclCommDeregister(comm, recv_handle));
+
+    NCCLCHECK(ncclMemFree(d_sendbuff));
+    NCCLCHECK(ncclMemFree(d_recvbuff));
+
+    NCCLCHECK(ncclCommFinalize(comm));
+    NCCLCHECK(ncclCommDestroy(comm));
+    ```
+  </Step>
+</Steps>
+
+## Build and run the example
+
+```bash
+# From docs/examples/04_user_buffer_registration/
+make 01_allreduce
+
+cd 01_allreduce
+make
+./allreduce_ub
+```
+
+## When to use buffer registration
+
+<Tabs>
+  <Tab title="Use it when">
+    - You run the same collective repeatedly on the same buffers (training loops, inference serving)
+    - You need the lowest possible per-call overhead for throughput-critical workloads
+    - You intend to use symmetric memory windows or the device API — both require registered buffers
+    - You want to reduce NCCL's internal channel usage
+  </Tab>
+  <Tab title="Skip it when">
+    - Buffers change between calls (dynamic shapes, variable-length sequences)
+    - The collective is called only once or infrequently
+    - Simplicity matters more than marginal performance gains on small payloads
+  </Tab>
+</Tabs>
+
+<Tip>
+Buffer registration is a prerequisite for symmetric memory windows (`ncclCommWindowRegister`) and the device API (`ncclDevCommCreate`). If you plan to use either of those features, register your buffers even if you do not need the zero-copy benefit on its own.
+</Tip>
+
+## API summary
+
+| Function | Description |
+|---|---|
+| `ncclMemAlloc(ptr, size)` | Allocate NCCL-aligned device memory |
+| `ncclMemFree(ptr)` | Free memory allocated by `ncclMemAlloc` |
+| `ncclCommRegister(comm, buff, size, handle)` | Register a buffer and get an opaque handle |
+| `ncclCommDeregister(comm, handle)` | Release a previously registered buffer |

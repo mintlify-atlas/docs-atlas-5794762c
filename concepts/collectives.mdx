@@ -1,0 +1,250 @@
+---
+title: "Collective communication operations in NCCL explained"
+description: "AllReduce, AllGather, ReduceScatter, Broadcast, Reduce, Gather, Scatter, and AlltoAll — signatures, buffer semantics, and in-place support for each."
+---
+
+Collective operations involve every rank in a communicator simultaneously. Unlike point-to-point transfers, each collective has a well-defined mathematical or data-movement contract: every rank must call the function with matching parameters, and NCCL coordinates the transfer automatically. All collective calls enqueue work onto a CUDA stream and return before the GPU has finished — synchronize the stream when you need the result in host memory.
+
+## Reduction operations
+
+Several collectives accept a reduction operator (`ncclRedOp_t`). The following built-in operators are available:
+
+| Value | Meaning |
+|---|---|
+| `ncclSum` | Element-wise sum |
+| `ncclProd` | Element-wise product |
+| `ncclMax` | Element-wise maximum |
+| `ncclMin` | Element-wise minimum |
+| `ncclAvg` | Element-wise average (sum divided by rank count) |
+
+For custom pre-multiplication, see [Data types and reduction operations](/concepts/data-types).
+
+## Collective reference
+
+### AllReduce
+
+Reduces arrays from all ranks using the specified operator and places an identical copy of the result on every rank.
+
+```
+Before:  rank 0: [A]   rank 1: [B]   rank 2: [C]
+After:   rank 0: [A⊕B⊕C]   rank 1: [A⊕B⊕C]   rank 2: [A⊕B⊕C]
+```
+
+```c
+ncclResult_t ncclAllReduce(const void* sendbuff, void* recvbuff,
+                            size_t count, ncclDataType_t datatype,
+                            ncclRedOp_t op, ncclComm_t comm,
+                            cudaStream_t stream);
+```
+
+In-place: set `sendbuff == recvbuff`.
+
+Example — sum gradients across all GPUs:
+
+```c
+// Each GPU contributes its rank value; all end up with the global sum
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    NCCLCHECK(ncclAllReduce(sendbuff[i], recvbuff[i], size,
+                            ncclFloat, ncclSum, comms[i], streams[i]));
+}
+NCCLCHECK(ncclGroupEnd());
+
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(i);
+    cudaStreamSynchronize(streams[i]);
+}
+// Expected: recvbuff[i][0] == 0 + 1 + 2 + ... + (num_gpus - 1)
+```
+
+---
+
+### AllGather
+
+Each rank contributes `sendcount` elements; every rank receives all contributions concatenated in rank order. The receive buffer on rank `i` contains data from rank `j` at offset `j * sendcount`.
+
+```
+Before:  rank 0: [A]      rank 1: [B]      rank 2: [C]
+After:   rank 0: [A|B|C]  rank 1: [A|B|C]  rank 2: [A|B|C]
+```
+
+```c
+ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff,
+                            size_t sendcount, ncclDataType_t datatype,
+                            ncclComm_t comm, cudaStream_t stream);
+```
+
+`recvbuff` must be at least `nranks * sendcount` elements.  
+In-place: `sendbuff == recvbuff + rank * sendcount`.
+
+---
+
+### ReduceScatter
+
+Reduces data across all ranks and distributes the result so that rank `i` receives the `i`-th block of the reduced output.
+
+```
+Before:  rank 0: [A0|A1|A2]  rank 1: [B0|B1|B2]  rank 2: [C0|C1|C2]
+After:   rank 0: [A0⊕B0⊕C0]  rank 1: [A1⊕B1⊕C1]  rank 2: [A2⊕B2⊕C2]
+```
+
+```c
+ncclResult_t ncclReduceScatter(const void* sendbuff, void* recvbuff,
+                                size_t recvcount, ncclDataType_t datatype,
+                                ncclRedOp_t op, ncclComm_t comm,
+                                cudaStream_t stream);
+```
+
+`sendbuff` must be at least `nranks * recvcount` elements.  
+In-place: `recvbuff == sendbuff + rank * recvcount`.
+
+---
+
+### Broadcast
+
+Copies `count` values from the root rank to all other ranks.
+
+```
+Before:  rank 0 (root): [X]  rank 1: [?]  rank 2: [?]
+After:   rank 0: [X]         rank 1: [X]  rank 2: [X]
+```
+
+```c
+ncclResult_t ncclBroadcast(const void* sendbuff, void* recvbuff,
+                            size_t count, ncclDataType_t datatype,
+                            int root, ncclComm_t comm, cudaStream_t stream);
+```
+
+`root` is a rank index, not a CUDA device ID.  
+In-place: `sendbuff == recvbuff`.  
+Non-root ranks may pass `NULL` for `sendbuff`.
+
+---
+
+### Reduce
+
+Reduces data from all ranks and places the result only on the root rank.
+
+```
+Before:  rank 0: [A]  rank 1: [B]  rank 2: [C]
+After:   rank 0 (root): [A⊕B⊕C]   rank 1: [?]  rank 2: [?]
+```
+
+```c
+ncclResult_t ncclReduce(const void* sendbuff, void* recvbuff,
+                         size_t count, ncclDataType_t datatype,
+                         ncclRedOp_t op, int root,
+                         ncclComm_t comm, cudaStream_t stream);
+```
+
+Non-root ranks may pass `NULL` for `recvbuff`.  
+In-place: `sendbuff == recvbuff` on the root rank.
+
+---
+
+### Gather
+
+Each rank sends `count` elements from `sendbuff` to the root. The root places data from rank `i` at `recvbuff + i * count`. Non-root ranks do not use `recvbuff`.
+
+```
+Before:  rank 0: [A]  rank 1: [B]  rank 2: [C]
+After:   rank 0 (root): [A|B|C]    rank 1: [-]  rank 2: [-]
+```
+
+```c
+ncclResult_t ncclGather(const void* sendbuff, void* recvbuff,
+                         size_t count, ncclDataType_t datatype,
+                         int root, ncclComm_t comm, cudaStream_t stream);
+```
+
+In-place: `sendbuff == recvbuff + root * count`.
+
+---
+
+### Scatter
+
+The root distributes `count` elements to each rank. Data for rank `i` is read from `sendbuff + i * count`. Non-root ranks do not use `sendbuff`.
+
+```
+Before:  rank 0 (root): [A|B|C]
+After:   rank 0: [A]   rank 1: [B]   rank 2: [C]
+```
+
+```c
+ncclResult_t ncclScatter(const void* sendbuff, void* recvbuff,
+                          size_t count, ncclDataType_t datatype,
+                          int root, ncclComm_t comm, cudaStream_t stream);
+```
+
+In-place: `recvbuff == sendbuff + root * count`.
+
+---
+
+### AlltoAll
+
+Each rank sends a distinct block of `count` elements to every other rank and receives a distinct block from every other rank. Data sent to rank `j` is read from `sendbuff + j * count`; data received from rank `i` is written to `recvbuff + i * count`.
+
+```
+Before:  rank 0: [to0|to1|to2]   rank 1: [to0|to1|to2]   rank 2: [to0|to1|to2]
+After:   rank 0: [r0|r0|r0]      rank 1: [r1|r1|r1]       rank 2: [r2|r2|r2]
+         (received block from each sender)
+```
+
+```c
+ncclResult_t ncclAlltoAll(const void* sendbuff, void* recvbuff,
+                           size_t count, ncclDataType_t datatype,
+                           ncclComm_t comm, cudaStream_t stream);
+```
+
+<Note>
+`ncclAlltoAll` does not have a built-in reduction operator. Each element is transferred as-is from one rank's send buffer to another rank's receive buffer.
+</Note>
+
+## Summary table
+
+| Collective | Reduction op | Root required | In-place support |
+|---|---|---|---|
+| `ncclAllReduce` | Yes | No | `sendbuff == recvbuff` |
+| `ncclAllGather` | No | No | `sendbuff == recvbuff + rank * sendcount` |
+| `ncclReduceScatter` | Yes | No | `recvbuff == sendbuff + rank * recvcount` |
+| `ncclBroadcast` | No | Yes | `sendbuff == recvbuff` |
+| `ncclReduce` | Yes | Yes | `sendbuff == recvbuff` (root only) |
+| `ncclGather` | No | Yes | `sendbuff == recvbuff + root * count` |
+| `ncclScatter` | No | Yes | `recvbuff == sendbuff + root * count` |
+| `ncclAlltoAll` | No | No | No |
+
+## Single-process multi-GPU usage
+
+When managing multiple GPUs from a single process, wrap collective calls in `ncclGroupStart` / `ncclGroupEnd` to avoid inter-CPU synchronization deadlocks. The full AllReduce example below is taken from `docs/examples/03_collectives/01_allreduce/main.cc`:
+
+```c
+// Initialize communicators for all visible GPUs
+NCCLCHECK(ncclCommInitAll(comms, num_gpus, NULL));
+
+// Allocate and populate per-GPU buffers (see full example for details)
+const size_t size = 32 * 1024 * 1024; // 32M floats
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(i);
+    cudaStreamCreate(&streams[i]);
+    cudaMalloc(&sendbuff[i], size * sizeof(float));
+    cudaMalloc(&recvbuff[i], size * sizeof(float));
+}
+
+// Group all per-GPU calls so NCCL can execute them concurrently
+NCCLCHECK(ncclGroupStart());
+for (int i = 0; i < num_gpus; i++) {
+    NCCLCHECK(ncclAllReduce(sendbuff[i], recvbuff[i], size,
+                            ncclFloat, ncclSum, comms[i], streams[i]));
+}
+NCCLCHECK(ncclGroupEnd());
+
+// Wait for GPU work to complete before reading results
+for (int i = 0; i < num_gpus; i++) {
+    cudaSetDevice(i);
+    cudaStreamSynchronize(streams[i]);
+}
+```
+
+<Tip>
+See [Group semantics and operation fusion](/concepts/group-semantics) for a detailed explanation of when and why to use `ncclGroupStart`/`ncclGroupEnd`.
+</Tip>

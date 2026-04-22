@@ -1,0 +1,253 @@
+---
+title: "How to debug and diagnose NCCL applications"
+description: "Use NCCL_DEBUG levels, NCCL_DEBUG_SUBSYS filters, NCCL_DEBUG_FILE, and error APIs to diagnose hangs, transport failures, and unexpected behavior."
+---
+
+NCCL provides a tiered logging system controlled through environment variables, and a set of C API functions for programmatic error inspection. Understanding these tools is essential for diagnosing hangs, transport problems, and unexpected behavior in multi-GPU and multi-node applications.
+
+## Debug levels with NCCL_DEBUG
+
+The `NCCL_DEBUG` environment variable sets the minimum severity of messages that NCCL emits. Messages go to `stderr` by default, or to the file set by `NCCL_DEBUG_FILE`.
+
+<AccordionGroup>
+  <Accordion title="WARN — errors only (recommended for production)">
+    The lowest useful level. NCCL prints only error messages that indicate something went wrong. Each warning includes the source file, line number, and a human-readable description.
+
+    ```bash
+    export NCCL_DEBUG=WARN
+    ```
+
+    Example output:
+    ```
+    hostname:1234:1234 [0] transport/net_ib/connect.cc:800 NCCL WARN
+    NET/IB : Got completion with error 12, opcode 0, len 0, vendor err 129
+    ```
+  </Accordion>
+
+  <Accordion title="INFO — initialization and performance details">
+    The most useful level for diagnosing configuration and transport problems. NCCL logs which devices and transports are selected, channel counts, algorithm choices, and environment variable values as they are read.
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    ```
+
+    Example output:
+    ```
+    hostname:1234:1234 [0] NCCL INFO Bootstrap : Using eth0:10.0.0.1<0>
+    hostname:1234:1234 [0] NCCL INFO NET/IB : Using mlx5_0:1/RoCE
+    hostname:1234:1234 [0] NCCL INFO Trees [0] 1/-1/-1->0->-1 [1] 1/-1/-1->0->-1
+    hostname:1234:1234 [0] NCCL INFO Channel 00/02 : 0 1
+    ```
+  </Accordion>
+
+  <Accordion title="TRACE — per-operation verbose tracing">
+    Emits a message for every internal operation including proxy thread activity, collective launches, and memory registrations. This level generates very large log volumes and is only available in builds compiled with the `ENABLE_TRACE` preprocessor flag.
+
+    ```bash
+    export NCCL_DEBUG=TRACE
+    ```
+
+    <Warning>
+    `TRACE` output can consume several gigabytes per minute on busy systems. Always redirect output to a file with `NCCL_DEBUG_FILE` when using this level.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="VERSION — library version string only">
+    Prints the NCCL version line and exits the debug path immediately. Useful for verifying which library version is loaded without enabling other output.
+
+    ```bash
+    export NCCL_DEBUG=VERSION
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Filtering with NCCL_DEBUG_SUBSYS
+
+When `NCCL_DEBUG=INFO`, all subsystem messages are shown by default (the mask includes `INIT`, `BOOTSTRAP`, and `ENV`). Use `NCCL_DEBUG_SUBSYS` to limit output to the subsystems most relevant to the problem.
+
+The value is a comma-separated list of subsystem tokens. Prefix the list with `^` to invert (show everything *except* the listed subsystems).
+
+```bash
+# Show only network transport messages
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=NET
+
+# Show init and topology messages
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=INIT,GRAPH
+
+# Show everything except per-call tracing
+export NCCL_DEBUG=TRACE
+export NCCL_DEBUG_SUBSYS=^CALL
+```
+
+Available subsystem tokens (defined in `src/debug.cc`):
+
+| Token | What it covers |
+|-------|----------------|
+| `ALL` | Every subsystem |
+| `INIT` | Communicator initialization, device setup |
+| `COLL` | Collective enqueue and dispatch |
+| `P2P` | Point-to-point send/recv |
+| `SHM` | Shared-memory transport |
+| `NET` | All network transports |
+| `GRAPH` | Topology detection and graph search |
+| `TUNING` | Algorithm and protocol selection |
+| `ENV` | Environment variable reads (shows effective values) |
+| `ALLOC` | GPU and CPU memory allocations |
+| `CALL` | Public API entry/exit tracing |
+| `PROXY` | Background proxy thread operations |
+| `NVLS` | NVLink SHARP operations |
+| `BOOTSTRAP` | Rank-to-rank bootstrap rendezvous |
+| `REG` | Buffer registration and deregistration |
+| `PROFILE` | Internal profiling events |
+| `RAS` | Reliability, availability, serviceability subsystem |
+| `DESTROY` | Communicator teardown |
+
+## Redirecting logs to a file
+
+Set `NCCL_DEBUG_FILE` to a path to redirect all debug output away from `stderr`. The path supports two substitutions: `%h` expands to the hostname and `%p` expands to the process PID.
+
+```bash
+# All ranks write to separate files
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_FILE=/tmp/nccl-%h-%p.log
+```
+
+<Tip>
+Using `%h` and `%p` together ensures each process on every node writes to a distinct file, avoiding interleaved output in multi-process launches.
+</Tip>
+
+## Adding timestamps
+
+By default, timestamps are added only to `WARN`-level messages. Use `NCCL_DEBUG_TIMESTAMP_LEVELS` to enable them on other levels:
+
+```bash
+# Add timestamps to all log levels
+export NCCL_DEBUG_TIMESTAMP_LEVELS=ALL
+
+# Add timestamps to INFO and WARN
+export NCCL_DEBUG_TIMESTAMP_LEVELS=INFO,WARN
+```
+
+The timestamp format follows `strftime` syntax and defaults to `[%F %T] `. Add millisecond precision using the `%3f` extension:
+
+```bash
+export NCCL_DEBUG_TIMESTAMP_FORMAT="[%F %T.%3f] "
+```
+
+## C API: error inspection
+
+Use these functions in application code to handle NCCL errors programmatically.
+
+### ncclGetErrorString
+
+Returns a constant string describing an `ncclResult_t` error code. Useful for logging.
+
+```c
+ncclResult_t result = ncclAllReduce(sendbuf, recvbuf, count, datatype, op, comm, stream);
+if (result != ncclSuccess) {
+    fprintf(stderr, "NCCL error: %s\n", ncclGetErrorString(result));
+}
+```
+
+Error codes (defined in `src/nccl.h.in`):
+
+| Code | Value | Meaning |
+|------|-------|---------|
+| `ncclSuccess` | 0 | Operation completed successfully |
+| `ncclUnhandledCudaError` | 1 | CUDA error not mapped to an NCCL error |
+| `ncclSystemError` | 2 | System call or OS-level error |
+| `ncclInternalError` | 3 | Internal NCCL bug |
+| `ncclInvalidArgument` | 4 | Bad argument (null pointer, wrong size, etc.) |
+| `ncclInvalidUsage` | 5 | API misuse (wrong group nesting, mismatched ranks, etc.) |
+| `ncclRemoteError` | 6 | Error reported by a remote rank |
+| `ncclInProgress` | 7 | Non-blocking operation still in progress |
+| `ncclTimeout` | 8 | Operation exceeded its timeout |
+
+### ncclGetLastError
+
+Returns the last human-readable error string for a communicator. This string is the same text emitted by `NCCL_DEBUG=WARN` and is more descriptive than the numeric error code.
+
+```c
+ncclResult_t result = ncclAllReduce(...);
+if (result != ncclSuccess) {
+    fprintf(stderr, "NCCL error: %s\n", ncclGetLastError(comm));
+}
+```
+
+Passing `NULL` as the communicator returns the global last error string (defined in `src/debug.cc:34`).
+
+### ncclCommGetAsyncError
+
+When a communicator is created in non-blocking mode (`ncclConfig.blocking = 0`), operations do not fail synchronously. Poll this function to check for deferred errors.
+
+```c
+ncclResult_t asyncErr;
+ncclCommGetAsyncError(comm, &asyncErr);
+if (asyncErr != ncclSuccess) {
+    fprintf(stderr, "Async NCCL error: %s\n", ncclGetErrorString(asyncErr));
+    ncclCommAbort(comm);
+}
+```
+
+## Common debug workflows
+
+<AccordionGroup>
+  <Accordion title="Identifying which transport is selected">
+    Run with `NCCL_DEBUG=INFO` and look for `NET/` or `SHM/` lines in the output. These show the transport chosen for each pair of ranks and whether GPU Direct RDMA is enabled.
+
+    ```bash
+    NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET ./my_app 2>&1 | grep -E "NET/|SHM|Using"
+    ```
+  </Accordion>
+
+  <Accordion title="Capturing a full initialization log">
+    Capture everything that happens during communicator init before the first collective:
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    export NCCL_DEBUG_SUBSYS=ALL
+    export NCCL_DEBUG_FILE=/tmp/nccl-init-%h-%p.log
+    mpirun -np 8 ./my_app
+    ```
+  </Accordion>
+
+  <Accordion title="Checking environment variable values as read by NCCL">
+    The `ENV` subsystem logs each variable as NCCL reads it. This confirms whether your exports are being picked up:
+
+    ```bash
+    export NCCL_DEBUG=INFO
+    export NCCL_DEBUG_SUBSYS=ENV
+    ./my_app 2>&1 | grep "NCCL INFO"
+    ```
+  </Accordion>
+
+  <Accordion title="Tracing a specific collective">
+    Use `CALL` subsystem tracing to log public API entry and exit:
+
+    ```bash
+    export NCCL_DEBUG=TRACE
+    export NCCL_DEBUG_SUBSYS=CALL,COLL
+    export NCCL_DEBUG_FILE=/tmp/nccl-trace-%p.log
+    ./my_app
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Performance testing with nccl-tests
+
+The [nccl-tests](https://github.com/NVIDIA/nccl-tests/) repository provides bandwidth and latency benchmarks for all NCCL collectives. These are the canonical tools for validating transport configuration and measuring effective throughput.
+
+```bash
+git clone https://github.com/NVIDIA/nccl-tests.git
+cd nccl-tests
+make
+
+# Run allreduce test across 8 GPUs
+NCCL_DEBUG=INFO ./build/all_reduce_perf -b 8 -e 128M -f 2 -g 8
+```
+
+<Tip>
+Run nccl-tests with `NCCL_DEBUG=INFO` first to confirm the expected transport (IB, NVLink, or socket) is selected before interpreting benchmark numbers.
+</Tip>
